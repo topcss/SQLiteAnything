@@ -8,8 +8,15 @@
 python main.py serve                       # 读 config.jsonc
 python main.py serve --config other.jsonc  # 换一份配置
 python main.py serve --ui 8081             # 临时覆盖控制台端口（不写回）
-python main.py serve --force               # 端口被占时先结束占用进程（慎用）
+python main.py serve --force               # 控制台端口被占时先结束占用进程（慎用）
 ```
+
+`serve` 默认只拉起 Web 控制台：具体中间件不动，需要时在设置页里手动启动，避免
+占掉系统里其它进程的端口。唯一例外是配置里 `enabled: true`（随 `serve` 自启动）的
+服务——启动时会一并拉起，失败只记警告，不影响控制台。`--force` 也只作用于控制台端口。
+
+控制台监听成功后，会用系统默认浏览器打开 `server.bind` + `ui.port` 拼出的地址；
+自动化环境设 `SQLITEANY_NO_BROWSER=1` 可跳过这一步。
 
 端口、鉴权、数据目录、项目都在配置文件和 Web 设置页里管理，不再提供
 `--redis`、`--mongoauth`、`--s3-access-key` 这类命令行参数。
@@ -61,7 +68,8 @@ JSONC 支持 `//`、`/* */` 注释与尾逗号。**设置页保存时会规范�
 
 - 每个项目独立一套端口和独立数据目录；同一个进程里可以同时跑多个项目。
 - 不同项目的同名服务互不影响（例如两个项目各有一个 Redis）。
-- 端口在全进程内必须唯一；启动前会预检，冲突时逐条报出 `项目/服务`。
+- 控制台端口启动前预检，被占用时直接报出占用进程与处理办法（`--force` 或换端口）；
+  服务端口在真正启动时才检查，冲突只报一条错误并提示换端口或停掉占用者，不影响控制台。
 - 控制台是进程级的一个端口。顶部项目选择器只切换控制台读写哪个项目的数据目录，
   不会停掉其它项目已经运行的端口。
 - 「全部启动 / 全部停止」只作用于当前项目，且「全部启动」只启动配置里显式写过的服务。
@@ -166,5 +174,5 @@ PUT    /api/settings                    { bind?, log?, verbose?, uiPort? }
 | `server/config.py` | JSONC 解析、旧 INI 迁移、校验、规范化写回、中间件参数映射 |
 | `server/supervisor.py` | 多项目运行表：启停、改端口、项目管理、写回配置 |
 | `server/console/services.py` | 设置页 API：`/api/services`、`/api/projects`、`/api/settings` |
-| `server/cli.py` | 只读 `--config` / `--ui` / `--force`；启动所有项目 enabled 的服务 |
+| `server/cli.py` | 只读 `--config` / `--ui` / `--force`；先起控制台，再起 enabled 的自启动服务 |
 | `ui/settings/index.js` | Chrome 设置式的项目/服务/连接/数据/关于页面 |

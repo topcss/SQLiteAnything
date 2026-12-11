@@ -1,4 +1,4 @@
-"""``serve`` 的进程级行为：端口冲突、日志落盘、只有 UI 的启动方式。"""
+"""``serve`` 的进程级行为：默认只起控制台、自启动服务失败不影响控制台、端口冲突。"""
 from __future__ import annotations
 
 import json
@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from server.config import loads_jsonc
 
@@ -37,10 +38,20 @@ def wait_port(port: int, timeout: float = 20.0) -> bool:
     return False
 
 
+def port_open(port: int, timeout: float = 0.5) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 def base_env() -> dict:
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # 测试进程里不真的弹浏览器；是否打开由 OpenBrowserTest 单独验证
+    env["SQLITEANY_NO_BROWSER"] = "1"
     return env
 
 
@@ -66,21 +77,91 @@ def write_config(directory: str, services: dict, *, ui_enabled: bool = False,
     return path
 
 
-class ServePortConflictTest(unittest.TestCase):
-    """端口被占用时 ``serve`` 立刻失败并把原因说清楚：不碰数据文件。"""
+class ServeBootScopeTest(unittest.TestCase):
+    """默认只起控制台；enabled=true 的服务跟着起，起不来也只报警告。"""
 
     def setUp(self) -> None:
-        self.dir = tempfile.mkdtemp(prefix="sqliteany_cli_busy_")
+        self.dir = tempfile.mkdtemp(prefix="sqliteany_cli_boot_")
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
-    def test_busy_port_fails_fast(self):
+    def start(self, config: str, *extra: str) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "main.py"), "serve",
+             "--config", config, *extra],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", env=base_env())
+        self.addCleanup(self.stop, proc)
+        return proc
+
+    @staticmethod
+    def stop(proc: subprocess.Popen) -> str:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            _, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:  # pragma: no cover - 极端情况
+            proc.kill()
+            _, err = proc.communicate()
+        return err or ""
+
+    def test_default_boots_only_console(self):
+        redis_port = free_port()
+        ui_port = free_port()
+        config = write_config(self.dir, {"redis": {"enabled": False, "port": redis_port}},
+                              ui_enabled=True, ui_port=ui_port)
+        proc = self.start(config)
+        self.assertTrue(wait_port(ui_port), "控制台没有起来")
+        self.assertFalse(port_open(redis_port), "未开自启动的服务不该被拉起")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "data", "redis.db")))
+        self.assertIsNone(proc.poll())
+
+    def test_browser_url_comes_from_config(self):
+        """打开的地址是配置里的 ui.port，不是写死的 8080。"""
+        ui_port = free_port()
+        config = write_config(self.dir, {}, ui_enabled=True, ui_port=ui_port)
+        proc = self.start(config)
+        self.assertTrue(wait_port(ui_port), "控制台没有起来")
+        err = self.stop(proc)
+        self.assertIn("已跳过自动打开浏览器", err)
+        self.assertIn(f"http://127.0.0.1:{ui_port}/", err)
+
+    def test_autostart_service_boots_beside_console(self):
+        redis_port = free_port()
+        ui_port = free_port()
+        config = write_config(self.dir, {"redis": {"enabled": True, "port": redis_port}},
+                              ui_enabled=True, ui_port=ui_port)
+        self.start(config)
+        self.assertTrue(wait_port(ui_port), "控制台没有起来")
+        self.assertTrue(wait_port(redis_port), "自启动的服务没有起来")
+
+    def test_busy_autostart_port_keeps_console_up(self):
         holder = socket.socket()
         holder.bind(("127.0.0.1", 0))
         holder.listen(8)
         self.addCleanup(holder.close)
         busy = holder.getsockname()[1]
+        ui_port = free_port()
+        config = write_config(self.dir, {"redis": {"enabled": True, "port": busy}},
+                              ui_enabled=True, ui_port=ui_port)
+        proc = self.start(config)
+        self.assertTrue(wait_port(ui_port), "自启动失败不应影响控制台")
+        self.assertIsNone(proc.poll(), "控制台不应该退出")
+        err = self.stop(proc)
+        self.assertIn("default/redis", err)
+        self.assertIn("自启动失败", err)
+        self.assertIn("控制台不受影响", err)
+        # 端口冲突在加载中间件之前就报出来，数据文件不该被创建
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "data", "redis.db")))
 
-        config = write_config(self.dir, {"redis": {"enabled": True, "port": busy}})
+    def test_busy_console_port_fails_fast(self):
+        holder = socket.socket()
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(8)
+        self.addCleanup(holder.close)
+        busy = holder.getsockname()[1]
+        redis_port = free_port()
+        config = write_config(self.dir, {"redis": {"enabled": True, "port": redis_port}},
+                              ui_enabled=True, ui_port=busy)
         result = subprocess.run(
             [sys.executable, os.path.join(ROOT, "main.py"), "serve",
              "--config", config],
@@ -90,32 +171,9 @@ class ServePortConflictTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("端口已被占用", result.stderr)
-        self.assertIn(f"default/redis", result.stderr)
-        # 预检在加载中间件之前，数据文件根本不该被创建
+        self.assertIn("控制台", result.stderr)
+        self.assertFalse(port_open(redis_port), "控制台没起来时不该先起其它服务")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "data", "redis.db")))
-
-    def test_one_busy_port_blocks_all(self):
-        """多端口里有任何一个被占：整条命令不开工，而不是先起一半再崩。"""
-        holder = socket.socket()
-        holder.bind(("127.0.0.1", 0))
-        holder.listen(8)
-        self.addCleanup(holder.close)
-        busy = holder.getsockname()[1]
-        free = free_port()
-        config = write_config(self.dir, {
-            "redis": {"enabled": True, "port": free},
-            "mongo": {"enabled": True, "port": busy},
-        })
-        result = subprocess.run(
-            [sys.executable, os.path.join(ROOT, "main.py"), "serve",
-             "--config", config],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", env=base_env(), timeout=120)
-
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("default/mongo", result.stderr)
-        with self.assertRaises(OSError):
-            socket.create_connection(("127.0.0.1", free), timeout=0.5).close()
 
 
 class ServeHelpTest(unittest.TestCase):
@@ -131,6 +189,26 @@ class ServeHelpTest(unittest.TestCase):
         self.assertIn("--force", text)
         self.assertNotIn("--redis", text)
         self.assertNotIn("--requirepass", text)
+
+
+class OpenBrowserTest(unittest.TestCase):
+    """浏览器在控制台起来之后打开，地址取配置里的 ui.port，而不是写死的 8080。"""
+
+    def test_opens_url_after_console_starts(self):
+        from server import cli
+
+        with mock.patch.object(cli.webbrowser, "open", return_value=True) as opener, \
+                mock.patch.dict(cli.os.environ, {}, clear=True):
+            cli._open_browser("http://127.0.0.1:9123/")
+        opener.assert_called_once_with("http://127.0.0.1:9123/")
+
+    def test_env_guard_skips_browser(self):
+        from server import cli
+
+        with mock.patch.object(cli.webbrowser, "open") as opener, \
+                mock.patch.dict(cli.os.environ, {"SQLITEANY_NO_BROWSER": "1"}):
+            cli._open_browser("http://127.0.0.1:8080/")
+        opener.assert_not_called()
 
 
 class ServeLogTest(unittest.TestCase):

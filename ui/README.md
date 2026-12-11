@@ -43,14 +43,15 @@ ui/
 ## 启动
 
 ```bash
-# 读 config.jsonc，启动所有 enabled 的项目/服务 + 控制台
+# 读 config.jsonc，只起控制台（另有 enabled=true 的自启动服务才会一起起来）
 python main.py serve
 
-# 只起控制台（config.jsonc 里 ui.enabled=true；服务可以全关）
+# 临时换控制台端口（服务同样不随之启动）
 python main.py serve --ui 8080
 ```
 
 `config.jsonc` 的 `ui.port` 默认 8080；`server.bind` 默认只监听 `127.0.0.1`。
+控制台监听成功后会自动用默认浏览器打开该地址（`SQLITEANY_NO_BROWSER=1` 可跳过）。
 控制台直接读写 SQLite，**没有登录鉴权**，不要暴露公网。
 
 服务停止后，对应中间件的数据接口返回 `503 ServiceNotRunning`，页面显示「服务未启动」并提供

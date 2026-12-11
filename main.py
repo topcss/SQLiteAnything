@@ -25,7 +25,7 @@ def usage() -> str:
         "      python main.py serve [--config config.jsonc] [--ui 8080] [--force]",
         "      SQLiteAnything-v<版本>.exe --version",
         "",
-        "  serve   按 config.jsonc 启动多个项目/端口，并提供 Web 设置页",
+        "  serve   启动 Web 设置页（另起 config.jsonc 里随 serve 自启动的服务）",
         "          （默认 http://127.0.0.1:8080/ ，端口见 config.jsonc 的 ui）",
         "",
         "双击 exe（不带参数）等价于 serve；--help 查看本说明。",

@@ -23,7 +23,7 @@ from pathlib import Path
 from . import load_middleware
 from .config import (
     DEFAULT_CONFIG, DEFAULT_PORTS, PROJECT_SERVICES, Config, ConfigError,
-    ProjectConfig, ServiceConfig, middleware_config, save,
+    ProjectConfig, ServiceConfig, browser_url, middleware_config, save,
 )
 from .daemon import Server, probe
 from .log import log
@@ -127,19 +127,6 @@ def _file_size(path: str) -> int:
         return os.path.getsize(path)
     except OSError:
         return 0
-
-
-def _browser_host(bind: str) -> str:
-    """把监听地址换成浏览器能直接打开的主机：``0.0.0.0``/``::`` → 本机回环。
-
-    IPv6 字面量要加方括号，否则拼出来的 ``http://::1:8080/`` 不是合法 URL。
-    """
-    text = (bind or "").strip()
-    if text in ("", "0.0.0.0", "::", "[::]", "*"):
-        return "127.0.0.1"
-    if ":" in text and not text.startswith("["):
-        return f"[{text}]"
-    return text
 
 
 def _validate_port(value) -> int:
@@ -379,7 +366,8 @@ class Supervisor:
         except OSError as exc:
             raise ServiceError(
                 f"控制台端口 {target} 不可用（{exc.strerror or exc}）："
-                f"换一个端口，或先停掉占用它的进程", status=409) from None
+                f"改 config.jsonc 的 ui.port（或 --ui）后重启，或先停掉占用它的进程",
+                status=409) from None
         options = {
             "data_dir": self.active_data_dir(),
             "port": target,
@@ -405,9 +393,9 @@ class Supervisor:
         self._ui_middleware = middleware
         self._ui_since = time.time()
         # 带 http:// 前缀：Windows Terminal / VS Code 里可以直接 Ctrl+Click 打开
-        url = f"http://{_browser_host(self.bind)}:{target}/"
+        url = browser_url(self.bind, target)
         log("INFO", f"[ui] 已监听 {self.bind}:{target}（项目 {self.active_project_id}）"
-                    f"，浏览器打开 {url}")
+                    f"，地址 {url}")
         return self.snapshot()
 
     def stop_ui(self) -> None:
@@ -445,7 +433,7 @@ class Supervisor:
                 probe(self.bind, port)
             except OSError as exc:
                 message = (f"端口 {port} 不可用（{exc.strerror or exc}）："
-                           f"换一个端口，或先停掉占用它的进程")
+                           f"请在设置页换一个端口，或先停掉占用该端口的进程")
                 runtime.errors[name] = message
                 raise ServiceError(message, status=409) from None
 
@@ -461,7 +449,8 @@ class Supervisor:
                         middleware.close()
                     except Exception:  # noqa: BLE001
                         pass
-                message = f"端口 {port} 启动失败：{exc.strerror or exc}"
+                message = (f"端口 {port} 启动失败：{exc.strerror or exc}；"
+                           f"请在设置页换一个端口，或先停掉占用该端口的进程")
                 runtime.errors[name] = message
                 raise ServiceError(message, status=409) from None
             except Exception as exc:  # noqa: BLE001 - 加载中间件失败

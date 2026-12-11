@@ -17,8 +17,11 @@ SQLiteAnything 把十二种常用中间件打包进一个进程：启动后按�
 ![Web 控制台概览：12 个中间件与端口全部在线](docs/server.png)
 
 ```bash
-python main.py serve          # 起完，默认端口就位
+python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件在页面上按需启动
 ```
+
+启动时只拉起控制台，不会顺手占掉 12 个端口；配置里 `enabled: true`（随 serve 自启动）的服务
+才会一起起来，起不来也只报警告、不影响控制台。
 
 `redis-py`、`pymongo`、`elasticsearch-py`、`neo4j` 驱动、`psycopg`、`qdrant-client`、`boto3`、
 `kafka-python`、`paho-mqtt` 和 Nacos HTTP 客户端开箱即用。
@@ -64,7 +67,7 @@ python main.py serve          # 起完，默认端口就位
 
 | 传统方式                  | SQLiteAnything             |
 | --------------------- | -------------------------- |
-| 逐个下载、安装、启动、配置中间件      | 一条命令，十二个默认端口全部就位           |
+| 逐个下载、安装、启动、配置中间件      | 一条命令起控制台，12 个中间件在页面上按需一键启动 |
 | 同事 clone 完仓库，第一件事是配环境 | clone 完直接读代码、直接跑           |
 | CI 没装这些服务，集成测试被 skip  | 不需要 service container，测试照跑 |
 | 演示时网络一断，镜像和白名单一起失效    | 离线可用，数据可拷走                 |

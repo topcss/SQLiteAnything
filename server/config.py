@@ -78,6 +78,22 @@ DEFAULT_PORTS = {"redis": 6379, "mongo": 27017, "es": 9200, "neo4j": 7687,
                  "vector": 6333, "s3": 9000, "kafka": 9092, "mqtt": 1883,
                  "nacos": 8848, "ui": 8080}
 
+
+def browser_url(bind: str, port: int) -> str:
+    """控制台的浏览器地址：把监听地址换成浏览器能打开的主机。
+
+    ``0.0.0.0``/``::`` 这类表示「所有网卡」的地址换成本机回环；IPv6 字面量要加
+    方括号，否则拼出来的 ``http://::1:8080/`` 不是合法 URL。
+    """
+    text = (bind or "").strip()
+    if text in ("", "0.0.0.0", "::", "[::]", "*"):
+        host = "127.0.0.1"
+    elif ":" in text and not text.startswith("["):
+        host = f"[{text}]"
+    else:
+        host = text
+    return f"http://{host}:{int(port)}/"
+
 #: 各中间件的选项默认值（也是类型模板）
 SERVICE_DEFAULTS = {
     "redis": {"requirepass": None, "dbs": 16},
@@ -249,10 +265,10 @@ def _default_service(name: str, enabled: bool = False,
 
 
 def default_config() -> Config:
-    """没有配置文件时的一套默认值：一个默认项目，十个中间件全开。"""
+    """没有配置文件时的一套默认值：一个默认项目，服务全关（serve 只起控制台）。"""
     project = ProjectConfig(
         id="default", name="默认项目", data=str(ROOT / "data"),
-        services={name: _default_service(name, True, True)
+        services={name: _default_service(name, False, True)
                   for name in PROJECT_SERVICES})
     return Config(projects=[project], active_project="default")
 
@@ -449,7 +465,7 @@ def _from_dict(data: dict, path: Path) -> Config:
     if not cfg.projects:
         cfg.projects.append(ProjectConfig(
             id="default", name="默认项目", data=str(ROOT / "data"),
-            services={name: _default_service(name, True) for name in PROJECT_SERVICES}))
+            services={name: _default_service(name, False) for name in PROJECT_SERVICES}))
         cfg.warnings.append("配置里没有项目，已补一个默认项目")
 
     active = data.get("activeProject") or data.get("defaultProject")

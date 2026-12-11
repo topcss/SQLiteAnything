@@ -1,12 +1,13 @@
-"""``python main.py serve``：一个进程按 ``config.jsonc`` 启动多个项目/端口。
+"""``python main.py serve``：一个进程只负责拉起 Web 控制台。
 
     python main.py serve                       # 读 config.jsonc（缺失时自动生成/迁移）
     python main.py serve --config other.jsonc  # 换一份配置
     python main.py serve --ui 8081             # 临时覆盖控制台端口（不写回）
-    python main.py serve --force               # 端口被占时先结束占用进程
+    python main.py serve --force               # 控制台端口被占时先结束占用进程
 
-入口只保留这三项开关：端口、鉴权、数据目录、项目等都在 ``config.jsonc`` 与
-Web 设置页里管理。一个进程可以同时跑多个项目，每个项目一套独立端口和数据目录。
+启动只做两件事：拉起控制台，再拉起配置里 ``enabled=true``（随 serve 自启动）的服务。
+其余中间件一律不动，由用户在 Web 设置页里手动启动，避免占掉系统里其它进程的端口。
+某个自启动服务失败只记一条警告，不影响控制台。``--force`` 只作用于控制台端口。
 """
 from __future__ import annotations
 
@@ -17,9 +18,12 @@ import socket
 import subprocess
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
-from .config import DEFAULT_CONFIG, PROJECT_SERVICES, Config, ConfigError, load
+from .config import (
+    DEFAULT_CONFIG, PROJECT_SERVICES, Config, ConfigError, browser_url, load,
+)
 from .daemon import probe
 from .log import log, setup
 from .paths import app_root, is_frozen
@@ -120,7 +124,7 @@ def _kill_pid(pid: int) -> bool:
 
 
 def _force_free(bind: str, targets: list[tuple[str, int]]) -> None:
-    """``--force``：结束占着目标端口的进程，再交给正常预检兜底。"""
+    """``--force``：结束占着控制台端口的进程，再交给正常预检兜底。"""
     for label, port in targets:
         try:
             probe(bind, port)
@@ -157,14 +161,15 @@ def _owner(port: int) -> str | None:
     return f"{_process_name(pid)}（PID {pid}）"
 
 
-def _explain(bind: str, label: str, port: int, exc: OSError) -> list[str]:
-    """把 bind 失败翻成能照着做的几句话：谁占着、怎么让开、怎么查。"""
+def _explain(bind: str, port: int, exc: OSError) -> list[str]:
+    """把控制台端口 bind 失败翻成能照着做的几句话：谁占着、怎么让开、怎么查。"""
     code = getattr(exc, "winerror", None) or exc.errno
     if code in (errno.EADDRINUSE, _WSA_ADDRINUSE) or _listening(bind, port):
         owner = _owner(port)
         return [
             "端口已被占用" + (f"：{owner}正在监听" if owner else ""),
-            f"处理：加 --force 自动结束占用进程，或在 Web 设置页换一个端口（{label}）",
+            "处理：加 --force 结束占用进程，或改 config.jsonc 里的 ui.port"
+            "（设置页「连接」）后重启",
             f"排查：netstat -ano | findstr :{port}（Windows）"
             f" / lsof -i :{port}（macOS、Linux）",
         ]
@@ -178,12 +183,12 @@ def _explain(bind: str, label: str, port: int, exc: OSError) -> list[str]:
                       "该端口可能被 Windows 预留了（Hyper-V/WSL 会挤占端口段）")
         return [reason,
                 "查保留端口段：netsh interface ipv4 show excludedportrange protocol=tcp",
-                "或在 Web 设置页换一个端口"]
+                "或改 config.jsonc 里的 ui.port 后重启"]
     return [exc.strerror or str(exc)]
 
 
 def _check_ports(bind: str, targets: list[tuple[str, int]]) -> bool:
-    """启动前把每个端口试绑一遍；有冲突就逐条报清楚并返回 ``False``。"""
+    """启动前把控制台端口试绑一遍；绑不上就逐条报清楚并返回 ``False``。"""
     conflicts: list[tuple[str, int, OSError]] = []
     for label, port in targets:
         try:
@@ -194,16 +199,34 @@ def _check_ports(bind: str, targets: list[tuple[str, int]]) -> bool:
         return True
     for label, port, exc in conflicts:
         head = f"[serve] {label} "
-        for index, line in enumerate(_explain(bind, label, port, exc)):
+        for index, line in enumerate(_explain(bind, port, exc)):
             log("ERROR", head + line if index == 0 else " " * len(head) + line)
-    log("ERROR", "[serve] 启动中止：没有启动任何服务；释放端口或在设置页换端口后重试")
+    log("ERROR", "[serve] 启动中止：控制台没有启动；释放端口或换控制台端口后重试")
     return False
+
+
+def _open_browser(url: str) -> None:
+    """控制台真正监听之后再用系统默认浏览器打开它；打不开只提示，不影响服务。
+
+    自动化环境（测试、无桌面）设 ``SQLITEANY_NO_BROWSER=1`` 跳过。
+    """
+    if os.environ.get("SQLITEANY_NO_BROWSER"):
+        log("INFO", f"[ui] 已跳过自动打开浏览器（SQLITEANY_NO_BROWSER=1），地址 {url}")
+        return
+    try:
+        opened = webbrowser.open(url)
+    except Exception:  # noqa: BLE001 - 打开浏览器失败不能拖垮控制台
+        opened = False
+    if opened:
+        log("INFO", f"[ui] 已用默认浏览器打开 {url}")
+    else:
+        log("INFO", f"[ui] 浏览器没有自动打开，请手动访问 {url}")
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="SQLiteAnything" if is_frozen() else "python main.py serve",
-        description="按 config.jsonc 启动多个项目/端口；端口与参数都在配置和 Web 设置页里管理",
+        description="拉起 Web 控制台（另加配置里随 serve 自启动的服务）；端口与参数都在配置和 Web 设置页里管理",
         epilog="示例: SQLiteAnything serve --ui 8081；SQLiteAnything serve --force；"
                "双击 exe 等价于 serve")
     parser.add_argument("--config", default=None, metavar="FILE",
@@ -211,7 +234,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ui", type=int, default=None, metavar="PORT",
                         help="临时覆盖 Web 控制台端口（只影响本次启动，不写回配置）")
     parser.add_argument("--force", action="store_true",
-                        help="端口被占用时先结束占用进程（危险：会杀掉监听这些端口的进程）")
+                        help="控制台端口被占用时先结束占用进程（只作用于控制台）")
     return parser
 
 
@@ -249,31 +272,23 @@ def serve(argv: list[str]) -> int:
     ui_port = args.ui if args.ui is not None else cfg.ui_port
     ui_enabled = cfg.ui_enabled or args.ui is not None
 
-    targets: list[tuple[str, int]] = []
-    if ui_enabled:
-        targets.append(("控制台", ui_port))
+    # 只认 config.jsonc 里 enabled=true（随 serve 自启动）的服务；其余留给设置页手动启动
+    auto_targets: list[tuple[str, str, int]] = []
     for project in cfg.projects:
         for name in PROJECT_SERVICES:
             service = project.service(name)
             if service is not None and service.enabled:
-                targets.append((f"{project.id}/{name}", service.port))
-    if not targets:
-        parser.error("没有要启动的服务：在 config.jsonc 里 enable，"
-                     "或加 --ui PORT 只启动控制台")
+                auto_targets.append((project.id, name, int(service.port)))
+    if not ui_enabled and not auto_targets:
+        parser.error("没有要启动的服务：在 config.jsonc 里打开 ui.enabled，"
+                     "或在设置页给服务打开自启动")
 
-    # 同一进程内端口不能重复：两个项目都用 6379 时提前说清楚
-    seen: dict[int, str] = {}
-    for label, port in targets:
-        if port in seen:
-            log("ERROR", f"[serve] 端口 {port} 被 {seen[port]} 和 {label} 同时使用，"
-                         f"请在 config.jsonc 或设置页改成不同端口")
+    if ui_enabled:
+        # 控制台是唯一「必须起来」的东西，端口被占就交给用户处理；--force 也只作用于它
+        if args.force:
+            _force_free(bind, [("控制台", ui_port)])
+        if not _check_ports(bind, [("控制台", ui_port)]):
             return 1
-        seen[port] = label
-
-    if args.force:
-        _force_free(bind, targets)
-    if not _check_ports(bind, targets):
-        return 1
     for project in cfg.projects:
         log("INFO", f"[serve] 项目 {project.name}（{project.id}）数据目录: "
                     f"{_display(project.data)}")
@@ -284,21 +299,28 @@ def serve(argv: list[str]) -> int:
     try:
         if ui_enabled:
             try:
-                supervisor.start_ui(ui_port, boot=True)
+                snapshot = supervisor.start_ui(ui_port, boot=True)
             except ServiceError as exc:
                 log("ERROR", f"[ui] {exc.message}")
                 return 1
-        for project in cfg.projects:
-            for name in PROJECT_SERVICES:
-                service = project.service(name)
-                if service is None or not service.enabled:
-                    continue
-                try:
-                    supervisor.start(name, service.port, project=project.id, boot=True)
-                except ServiceError as exc:
-                    log("ERROR", f"[{project.id}/{name}] {exc.message}")
-                    log("ERROR", "[serve] 启动中止：本次已启动的服务都会关掉")
-                    return 1
+            actual = (snapshot.get("server") or {}).get("uiPortActual") or ui_port
+            _open_browser(browser_url(bind, actual))
+        booted = 0
+        for project_id, name, port in auto_targets:
+            try:
+                supervisor.start(name, port, project=project_id, boot=True)
+                booted += 1
+            except ServiceError as exc:
+                # 单个服务起不来不影响控制台：说清原因，让用户自己换端口或停掉占用者
+                log("WARN", f"[{project_id}/{name}] 自启动失败：{exc.message}")
+                log("WARN", f"[{project_id}/{name}] 控制台不受影响；可在 Web 设置页换端口，"
+                            f"或先停掉占用该端口的进程，再手动启动")
+        if auto_targets:
+            log("INFO", f"[serve] 自启动服务 {booted}/{len(auto_targets)} 个成功；"
+                        f"其余在 Web 设置页手动启动")
+        if not ui_enabled and not booted:
+            log("ERROR", "[serve] 没有服务启动成功，退出")
+            return 1
         log("INFO", "[serve] 按 Ctrl+C 停止")
         threading.Event().wait()
     except KeyboardInterrupt:

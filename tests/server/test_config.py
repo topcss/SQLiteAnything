@@ -237,11 +237,12 @@ port = 8081
 
 
 class DefaultConfigTest(unittest.TestCase):
-    def test_default_has_all_services_enabled(self):
+    def test_default_has_all_services_disabled(self):
+        """默认只起控制台：一套默认配置里不允许任何服务随 serve 自启动。"""
         cfg = default_config()
         self.assertEqual(cfg.project().id, "default")
         for name in config.PROJECT_SERVICES:
-            self.assertTrue(cfg.project().service(name).enabled)
+            self.assertFalse(cfg.project().service(name).enabled)
             self.assertEqual(cfg.project().service(name).port, DEFAULT_PORTS[name])
 
 
