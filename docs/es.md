@@ -26,11 +26,11 @@
 | 协议 | HTTP/1.1（含 keep-alive、chunked、HEAD、`Expect: 100-continue`），JSON 请求/响应 |
 | 声明的版本 | `8.11.0`（`GET /` 的 `version.number`）、`lucene_version: 9.8.0` |
 | 端点 | 28 种路径、**52 个 (方法, 路径) 路由**：索引管理、文档 CRUD、`_bulk`、`_search`、`_count`、`_mget`、`_update`、`_delete_by_query`、`_cat/*`、`_cluster/health`、`_stats`、`_refresh` |
-| 查询 DSL | **16 个顶层 query 子句**（见 §4.2） |
-| 聚合 | **8 种**：`terms`（含子聚合）、`stats`、`avg`、`min`、`max`、`sum`、`value_count`、`cardinality` |
+| 查询 DSL | **18 个顶层 query 子句**（见 §4.2） |
+| 聚合 | **10 种**：`terms`（含子聚合）、`stats`、`avg`、`min`、`max`、`sum`、`value_count`、`cardinality`、`histogram`、`date_histogram` |
 | 存储 | 一个 `es.db`（WAL 模式），文档原文 JSON + 每索引一张 FTS5 表 |
 | 依赖 | 运行时**零第三方依赖**；测试需要 `elasticsearch`（elasticsearch-py 8.11.0） |
-| 用例 | **402 个**，全部通过（真 `elasticsearch` 客户端 + 裸 socket + 真子进程） |
+| 用例 | **456 个**，全部通过（真 `elasticsearch` 客户端 + 裸 socket + 真子进程） |
 | 覆盖率 | `server/es` 整体 **87%**（明细见 §8.3） |
 | 适用 | 单机、万级文档、开发/测试环境、边缘检索、把 ES 当"可选依赖"而不是核心集群的业务 |
 | 不适用 | 需要副本/分片/集群、scroll/PIT/search_after、nested/geo/suggest、脚本、ACL 鉴权、海量文档与高并发写入的场景 |
@@ -298,13 +298,15 @@ PUT   /notes/_create/1 (已存在) → 409 {"error":{"type":"version_conflict_en
 
 ### 4.2 检索 DSL 支持矩阵
 
-**16 个顶层 query 子句**（`server/es/query.py` 的 `_QUERY_HANDLERS`）：
+**18 个顶层 query 子句**（`server/es/query.py` 的 `_QUERY_HANDLERS`）：
 
 | 类别 | 子句 | 关键选项 / 语义 |
 |---|---|---|
 | 匹配全部 | `match_all`、`match_none` | — |
 | 全文 | `match` | `operator`（默认 `or`，与 ES 一致）、`minimum_should_match`、`slop`（忽略）；`text` 走 `tokens()`，数组按字段级词项并集计命中；`keyword` 整串、数值/布尔/日期按值比较 |
 | 全文 | `match_phrase` | `slop` 为"顺序 + 间隔预算"近似（见 §10） |
+| 全文 | `fuzzy` | `value`、`fuzziness`（`0`/`1`/`2`/`AUTO`，也接受 `"2"`/`2.0`）、`prefix_length`、`transpositions`、`boost`（忽略）；`text` 按词项（查询折成 `tokens()`），`keyword` 整串区分大小写；数值/布尔/日期 → 400；**不做 FTS 预筛**（全表扫，见 §6.4） |
+| 全文 | `match_bool_prefix` | 最后一个词项按前缀、其余按词项；`operator`（默认 `or`）、`minimum_should_match`、`boost`（忽略）；`keyword` 整串前缀；可翻译成 FTS 预筛 |
 | 全文 | `multi_match` | `fields`（支持 `*`/`a.*`）、`type`：`best_fields`/`most_fields`/`phrase`/`phrase_prefix` |
 | 全文 | `query_string` | `field:term`、`field:"phrase"`、`field:(a OR b)`、`AND/OR/NOT`、`+`/`-`、`term*`、括号、`default_field`、`default_operator`；隐式连接是 **AND** |
 | 词项 | `term`、`terms` | `keyword` 整串大小写敏感；`text` 按单 token；数值/布尔/日期类型敏感；数组任一元素命中 |
@@ -317,7 +319,7 @@ PUT   /notes/_create/1 (已存在) → 409 {"error":{"type":"version_conflict_en
 | 组合 | `bool` | `must`/`should`/`filter`/`must_not`、`minimum_should_match`（整数/负数/百分比） |
 | 组合 | `constant_score` | `filter`、`boost`（`boost` 不参与打分） |
 
-**8 种聚合**：
+**10 种聚合**：
 
 | 聚合 | 选项 |
 |---|---|
@@ -326,6 +328,8 @@ PUT   /notes/_create/1 (已存在) → 409 {"error":{"type":"version_conflict_en
 | `avg` / `min` / `max` / `sum` | `field`；空集时 `sum` 为 `0.0`，其它为 `null` |
 | `value_count` | 非空值个数 |
 | `cardinality` | 去重值个数 |
+| `histogram` | `field`（数值）、`interval`（必填，正数）、`offset`（必须落在 `[0, interval)`）、`min_doc_count`（默认 0，补首尾之间的空桶）、子 `aggs`；`key` 整数值回 `int` |
+| `date_histogram` | `field`（`date`/`date_nanos`）、`calendar_interval`（`minute`/`hour`/`day`/`week`/`month`/`quarter`/`year`，别名 `1m`/`1h`/`1d`/`1w`/`1M`/`1q`/`1y`）或 `fixed_interval`（`ms`/`s`/`m`/`h`/`d` 带倍数，如 `30s`、`2d`）二选一、`min_doc_count`（默认 0）、`time_zone`（只接受 UTC）；回 `key`/`key_as_string`/`doc_count`；子 `aggs` |
 
 **其它检索参数**：
 
@@ -353,14 +357,18 @@ PUT   /notes/_create/1 (已存在) → 409 {"error":{"type":"version_conflict_en
 | `scroll` | `_search?scroll=1m` → 400 `illegal_argument_exception` |
 | `search_after` / `pit` / `collapse` / `suggest` / `explain` / `terminate_after` / `profile` / `knn` / `script_fields` / `rescore` / `indices_boost` | search body 里出现 → 400 `illegal_argument_exception` |
 | `nested` 查询 | 未知 query → 400 `parsing_exception` |
-| `geo_*`、`fuzzy`、`more_like_this`、`script_score`、`function_score`、`intervals` 等 | 未知 query → 400 |
+| `geo_*`、`more_like_this`、`script_score`、`function_score`、`intervals` 等 | 未知 query → 400 |
+| `fuzzy` 的 `max_expansions`/`analyzer`/`rewrite`/`fuzzy_rewrite` | 400 `parsing_exception`（未实现的键一律报错，不静默忽略） |
+| `match_bool_prefix` 的 `analyzer`/`slop`/`max_expansions`/`fuzziness` | 同上 |
+| `histogram` 的 `extended_bounds`/`hard_bounds`/`keyed`/`missing` | 400 `parsing_exception` |
+| `date_histogram` 的 `format`/`offset`/`extended_bounds`/`hard_bounds`/`keyed`/`missing`、非 UTC 的 `time_zone` | 400 `parsing_exception` |
 | `_msearch` / `_msearch_template` | 404 `no_handler_found_exception` |
 | `_reindex` / `_update_by_query` | 404 `no_handler_found_exception` |
 | 脚本更新（`_update` / bulk update 里的 `script`） | 400 `illegal_argument_exception` |
 | `_analyze` 自定义分析器 | 404（无该端点） |
 | `_transform`、CCR、snapshot/restore | 404 |
 | 别名写入（`POST /_aliases`） | 404；建索引时 `aliases` 被静默忽略（GET 回 `"aliases": {}`） |
-| `composite`、`date_histogram`、`histogram`、`nested` 聚合 | 未知聚合 → 400 |
+| `composite`、`nested`、`percentiles` 等聚合 | 未知聚合 → 400 |
 | 鉴权（规划中的 `--es-auth`） | 未实现；只能靠 `--bind` 限制来源 |
 | 请求体 gzip（`http_compress=True`） | 400（按非 UTF-8 JSON 处理失败） |
 
@@ -449,6 +457,10 @@ PUT   /notes/_create/1 (已存在) → 409 {"error":{"type":"version_conflict_en
    "文本字段上 Python 判定命中 ⇒ FTS 能筛到"；其它类型走全表扫，不会漏。
 4. **兜底**：FTS 表达式被 SQLite 拒绝（`sqlite3.Error`）或翻译不出（`None`）→ 退化为全表扫，
    宁可慢不可漏。测试里有随机文档/随机查询的"超集性质"断言。
+5. **新 query 的预筛取舍**：`fuzzy` 的编辑距离无法用词项表达，`_plan` 恒返回 `None`（全表扫，
+   正确但慢）；`match_bool_prefix` 能翻译成 `"term"` + `term*`，按最小的 clause 数决定 AND/OR。
+   两者的参数校验在 `_plan` 里先跑一遍，所以**空索引也会返回 400**，不会因为"没有候选文档"
+   而静默 200。
 
 ### 6.5 存储模型
 
@@ -496,7 +508,18 @@ es_fts_<sha1(index)[:16]>(doc_id UNINDEXED, content)        -- 每索引一张 F
 
 键名以下划线开头的字段不参与推断。**不做 `date` 动态识别**：日期要按日期比较必须显式声明 `date`。
 
-### 6.8 评分
+### 6.8 聚合执行位置
+
+- `store.search` 在**分页前**用全量命中集调用 `query.aggregate`，`size: 0` 只回聚合（与 ES 一致）；
+  `post_filter` 在聚合之后才过滤 hits，因此不影响桶。
+- 聚合是纯 Python：`_raw_values` 取字段值（数组展开、`a.b` 嵌套、多字段读父字段），
+  数值桶用 `floor((value - offset) / interval)` 对齐，日期桶先用 `_parse_date` 转 epoch 秒再按
+  日历/fixed 网格对齐（**只用 `datetime` 算术，不用 `fromtimestamp`**：Windows 上负时间戳会抛
+  `OSError`，pre-1970 数据也能分桶）。
+- `min_doc_count = 0` 时补齐首尾之间的空桶；桶数上限 65536（`search.max_buckets` 默认值）超限报 400。
+- 子聚合在桶内文档集上递归调用 `aggregate`；`_reject_agg_params` 把未实现的键直接转成 400。
+
+### 6.9 评分
 
 - FTS 预筛路径：`_score = round(-bm25(fts), 6)`（FTS5 的 bm25，值越小越相关，取负后越大越相关）。
 - 全表扫路径（查询无法翻译成 FTS）：`_score = 1.0`。
@@ -586,7 +609,7 @@ OSError: [WinError 10048] 通常每个套接字地址(协议/网络地址/端口
 ### 8.1 运行
 
 ```bash
-# 只跑 ES 的 6 个文件（402 个用例，约 40~60 秒）
+# 只跑 ES 的 6 个文件（456 个用例，约 40~60 秒）
 python -m unittest tests.es.test_analyze tests.es.test_http tests.es.test_query \
   tests.es.test_store tests.es.test_endpoints tests.es.test_server -v
 
@@ -603,16 +626,16 @@ python -m unittest tests.es.test_query -v
 测试依赖：`pip install elasticsearch`（8.11.0；没有它 `test_server` 会导入失败）。
 不要用 `discover` 跑全量——其它中间件（mongo/s3/neo4j）正在并行开发，不属于本文范围。
 
-### 8.2 用例分布（实测 402 个）
+### 8.2 用例分布（实测 456 个）
 
 | 文件 | 用例数 | 重点 |
 |---|---|---|
 | `tests/es/test_analyze.py` | 12 | 切词口径、CJK 按字、`fold`/`index_text`、位置 |
 | `tests/es/test_http.py` | 25 | 裸 socket：请求行/头、Content-Length、chunked、keep-alive 三种判定、HEAD、半包/粘包、413/431/400、100-continue、EOF |
-| `tests/es/test_query.py` | 96 | 16 类 query、短语/slop、query_string、数组/嵌套、排序、`_source`、8 种聚合、高亮、`fts_plan` 超集性质（随机用例） |
+| `tests/es/test_query.py` | 140 | 18 类 query（含 `fuzzy`/`match_bool_prefix`）、短语/slop、query_string、数组/嵌套、排序、`_source`、10 种聚合（含 `histogram`/`date_histogram` 的空桶/边界/错误路径）、高亮、`fts_plan` 超集性质（随机用例） |
 | `tests/es/test_store.py` | 129 | 索引/映射/文档 CRUD、自动建索引、settings 校验、bulk 单条失败、动态映射、FTS 一致性、resolve 模式、并发写、delete_by_query |
 | `tests/es/test_endpoints.py` | 58 | 路由逐条打：状态码、HEAD、405、错误体、NDJSON、cat 文本/json、`_source` 参数、URL 编码 id、keep-alive |
-| `tests/es/test_server.py` | 82 | 真 `elasticsearch` 客户端全流程、聚合/高亮/多索引、并发写入、`_score`/`match` 语义回归（date/数值/`_id` 字段、默认 OR、数组、`post_filter`/`min_score`）、集群健康 yellow/green、cat 列、子进程 `serve --es` 冒烟 |
+| `tests/es/test_server.py` | 92 | 真 `elasticsearch` 客户端全流程、聚合/高亮/多索引、`fuzzy`/`match_bool_prefix`、`histogram`/`date_histogram` 桶形状与 400 错误、并发写入、`_score`/`match` 语义回归（date/数值/`_id` 字段、默认 OR、数组、`post_filter`/`min_score`）、集群健康 yellow/green、cat 列、子进程 `serve --es` 冒烟 |
 
 ### 8.3 覆盖率（`coverage`，行覆盖，实测）
 
@@ -696,6 +719,15 @@ python -m unittest tests.es.test_query -v
 | `query_string` 隐式运算符 | 默认 OR | **默认 AND**；只认大写 `AND/OR/NOT` |
 | `minimum_should_match` | 支持 `2<-25%` 等条件语法 | 支持整数/负数/百分比，不支持条件语法 |
 | `regexp` | Lucene 正则 | Python `re.fullmatch` |
+| `fuzzy` 的分析口径 | term-level，不分析查询文本 | `text` 字段把查询折成 `tokens()` 词项后与字段词项比（任一在距离内即命中）；`keyword` 整串区分大小写 |
+| `fuzzy` 的 `fuzziness` | `AUTO` 按词项长度 | 一致（≤2→0、3–5→1、其余 2，按**查询词项**长度）；3 及以上、负数、非整数 → 400；无 `max_expansions`/`rewrite` |
+| `match_bool_prefix` 的 `keyword` | Lucene 前缀（区分大小写） | 一致：整串前缀、区分大小写 |
+| `histogram` 的 `key` | 数值（整数桶给整数） | 一致：整数值回 `int`，非整数间隔给 `float` |
+| `histogram` 的 `offset` | 必须落在 `[0, interval)` | 一致（越界 400） |
+| `date_histogram` 的 `time_zone` | 任意时区 | 只接受 UTC（`UTC`/`Z`/`+00:00`），其它 400 |
+| `date_histogram` 的 `format`/`offset`/`extended_bounds`/`hard_bounds` | 支持 | 未实现 → 400（`key_as_string` 恒为 ISO8601 毫秒格式） |
+| `date_histogram` 的 `week` 起点 | ISO 周（周一） | 一致（周一） |
+| 分桶聚合的空桶 | `min_doc_count=0` 默认补齐 | 一致；桶数 > 65536 → 400 |
 | `terms` 聚合的日期键 | `key` + `key_as_string` | 只有 `key`，无 `key_as_string` |
 | `_settings` 值类型 | 字符串（`"0"`） | 一致：所有 settings 值按字符串保存；索引 settings 只回 `number_of_shards/number_of_replicas/refresh_interval/max_result_window/provided_name/uuid/creation_date/version.created`，缺真实 ES 的 `routing.allocation` 等字段 |
 | 副本/分片 | 真实分片与副本 | `number_of_shards`/`number_of_replicas` 只存元数据（`number_of_replicas` 参与 `_cluster/health`/`_cat` 的 yellow 判定，但不真正分配副本）；`_shards`：文档类固定 `{total:1,successful:1,failed:0}`（真实 1 主 + 副本 = 2），search/count 带 `skipped:0` 且 `total = successful = max(1, 索引数)` |
@@ -740,10 +772,23 @@ python -m unittest tests.es.test_query -v
 2. 注册进 `_QUERY_HANDLERS`（名字即 DSL 里的键）。
 3. 在 `_plan()` 里决定 FTS 预筛：**只允许安全放大**（AND 少一条、OR 必须全可翻译、
    `must_not`/非文本子句忽略）；翻译不了就返回 `None`（全表扫），绝不能比 `match_query` 严。
+   若新 query 有参数校验，建议拆一个 `_xxx_options(body)` 纯函数，在 `_plan` 里先调一次：
+   空索引也能返回 400，而不是因为没有候选文档静默 200（`_fuzzy_options` /
+   `_match_bool_prefix_options` 就是这么做的）。
 4. 在 `tests/es/test_query.py` 补：命中/不命中、数组/嵌套、类型敏感、错误形态，
    以及随机超集性质用例（`test_known_cases_are_prefiltered` / `test_random_documents_and_queries`）。
 
-### 11.3 新增一个中间件（通用步骤）
+### 11.3 新增一个聚合类型
+
+1. 在 `_AGG_NUMERIC_MODES`（单值指标）或 `aggregate()` 的分支里加类型（分桶聚合自己返回
+   `{"buckets": [...]}`，桶内用 `_sub_aggs` + `aggregate` 递归）。
+2. 参数用 `_reject_agg_params(body, frozenset({...}), "name")` 白名单校验：未实现的键必须报
+   400，**不能静默忽略**；数值参数走 `_agg_positive_number` / `_agg_int` / `_agg_offset`。
+3. 分桶上限用 `_MAX_AGG_BUCKETS`（65536），空桶补齐只在 `min_doc_count == 0` 时做。
+4. 补 `tests/es/test_query.py`（桶键/计数/空桶/子聚合/错误路径）、`tests/es/test_server.py`
+   （真客户端看到的桶形状）和 `tests/e2e/test_es.py`（真端口）。
+
+### 11.4 新增一个中间件（通用步骤）
 
 1. 新建 `server/<name>/`，实现 `Middleware.create_handler`；非 RESP 协议在 handler 上实现 `serve_loop`。
 2. 在 `server/__init__.py` 的注册表登记，在 `server/cli.py` 加 `<name>` 端口参数。
@@ -811,5 +856,5 @@ A：改连接串即可（`Elasticsearch("http://127.0.0.1:9200")`），然后按
 - 规划与字段口径：[es-plan.md](es-plan.md)
 - 模板来源：[redis.md](redis.md)（12 节结构）
 - 实测环境：Windows 11、Python 3.14.3、elasticsearch-py 8.11.0、curl 8.22.0
-- 实测数字：402 个用例全部通过；`server/es` 行覆盖 87%（analyze 98 / commands 83 / core 93 /
+- 实测数字：456 个用例全部通过；`server/es` 行覆盖 87%（analyze 98 / commands 83 / core 93 /
   errors 100 / http 91 / query 84 / store 92）

@@ -419,7 +419,7 @@ class EsLifecycleE2E(_EsBase):
 
 @unittest.skipUnless(elasticsearch is not None, ES_MISSING)
 class EsOperationsE2E(_EsBase):
-    """M01–M09 元数据、D01–D10 数据操作。"""
+    """M01–M09 元数据、D01–D12 数据操作。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -977,6 +977,98 @@ class EsOperationsE2E(_EsBase):
                          f"{_error_body(exc)}\n{self.serve.diagnostics()}")
         self.assertEqual(_error_type(exc), "version_conflict_engine_exception")
         self.assertEqual(self.es.get(index=index, id="dup")["_source"], {"v": 1})
+
+    def test_d11_fuzzy_and_prefix_query(self):
+        """D11 模糊/补全检索：``fuzzy`` 编辑距离与 ``match_bool_prefix`` 前缀子句。"""
+        index = self.prefix + "-d11"
+        self.seed(self.es, index, _docs(6), properties={
+            "title": {"type": "text"},
+            "body": {"type": "text"},
+            "author": {"type": "keyword"},
+            "views": {"type": "long"},
+        })
+
+        nothing = self.es.search(index=index, size=20, query={
+            "fuzzy": {"body": {"value": "sqllite", "fuzziness": 0}}})
+        self.assertEqual(self.hit_ids(nothing), [])
+
+        fuzzy = self.es.search(index=index, size=20, query={
+            "fuzzy": {"body": {"value": "sqllite", "fuzziness": 1}}})
+        self.assertEqual(sorted(self.hit_ids(fuzzy)), ["doc0", "doc2", "doc4"])
+
+        # 不写 fuzziness 时按 AUTO（7 字符 → 2）命中；keyword 字段区分大小写整串比较
+        auto = self.es.search(index=index, size=20, query={
+            "fuzzy": {"body": {"value": "sQLlite"}}})
+        self.assertEqual(sorted(self.hit_ids(auto)), ["doc0", "doc2", "doc4"])
+        case_mismatch = self.es.search(index=index, size=20, query={
+            "fuzzy": {"author": {"value": "张", "fuzziness": 1}}})
+        self.assertEqual(self.hit_ids(case_mismatch), ["doc0", "doc3"])
+
+        prefix = self.es.search(index=index, size=20, query={
+            "match_bool_prefix": {"body": {"query": "sqlite gu",
+                                          "operator": "and"}}})
+        self.assertEqual(sorted(self.hit_ids(prefix)), ["doc0", "doc2", "doc4"])
+        keyword = self.es.search(index=index, size=20, query={
+            "match_bool_prefix": {"author": "张"}})
+        self.assertEqual(sorted(self.hit_ids(keyword)), ["doc0", "doc3"])
+
+        with self.assertRaises(elasticsearch.BadRequestError) as ctx:
+            self.es.search(index=index, size=20, query={
+                "fuzzy": {"body": {"value": "x", "max_expansions": 3}}})
+        self.assertEqual(ctx.exception.status_code, 400,
+                         self.serve.diagnostics())
+        self.assertEqual(_error_type(ctx.exception), "parsing_exception")
+
+    def test_d12_histogram_and_date_histogram(self):
+        """D12 分桶聚合：``histogram`` 数值桶（空桶补齐）与 ``date_histogram`` 日历月。"""
+        index = self.prefix + "-d12"
+        self.seed(self.es, index, [
+            ("a", {"title": "一月", "views": 10,
+                   "published": "2026-01-05T10:00:00Z"}),
+            ("b", {"title": "一月末", "views": 60,
+                   "published": "2026-01-20T00:00:00Z"}),
+            ("c", {"title": "三月", "views": 130,
+                   "published": "2026-03-01T00:00:00Z"}),
+        ], properties={
+            "title": {"type": "text"},
+            "views": {"type": "integer"},
+            "published": {"type": "date"},
+        })
+
+        response = self.es.search(index=index, size=0, aggs={
+            "by_views": {"histogram": {"field": "views", "interval": 50,
+                                       "min_doc_count": 1}},
+            "by_month": {"date_histogram": {"field": "published",
+                                            "calendar_interval": "month"}},
+            "monthly_views": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "min_doc_count": 1},
+                "aggs": {"avg_views": {"avg": {"field": "views"}}}},
+        })
+        self.assertEqual(response["hits"]["hits"], [])
+        self.assertEqual(self.total(response), 3)
+        aggregations = response["aggregations"]
+        self.assertEqual(
+            [(bucket["key"], bucket["doc_count"])
+             for bucket in aggregations["by_views"]["buckets"]],
+            [(0, 1), (50, 1), (100, 1)])
+        months = aggregations["by_month"]["buckets"]
+        self.assertEqual([bucket["key_as_string"] for bucket in months],
+                         ["2026-01-01T00:00:00.000Z",
+                          "2026-02-01T00:00:00.000Z",
+                          "2026-03-01T00:00:00.000Z"])
+        self.assertEqual([bucket["doc_count"] for bucket in months], [2, 0, 1])
+        monthly = aggregations["monthly_views"]["buckets"]
+        self.assertEqual([bucket["doc_count"] for bucket in monthly], [2, 1])
+        self.assertEqual(monthly[0]["avg_views"]["value"], 35.0)
+
+        with self.assertRaises(elasticsearch.BadRequestError) as ctx:
+            self.es.search(index=index, size=0, aggs={
+                "bad": {"date_histogram": {"field": "published",
+                                           "calendar_interval": "month",
+                                           "time_zone": "Asia/Shanghai"}}})
+        self.assertEqual(ctx.exception.status_code, 400,
+                         self.serve.diagnostics())
 
 
 if __name__ == "__main__":

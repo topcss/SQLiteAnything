@@ -94,8 +94,8 @@
       "name": "es",
       "label": "Elasticsearch",
       "status": "full",
-      "summary": "52 个路由、16 类 query、8 种聚合、bulk；单节点子集。",
-      "tests": 402,
+      "summary": "52 个路由、18 类 query、10 种聚合、bulk；单节点子集。",
+      "tests": 456,
       "parity": 26,
       "capabilities": [
         {
@@ -106,12 +106,12 @@
         {
           "name": "检索",
           "status": "full",
-          "note": "match/term/bool/range/prefix 等"
+          "note": "match/term/bool/range/prefix/fuzzy/match_bool_prefix 等 18 类"
         },
         {
           "name": "聚合",
           "status": "partial",
-          "note": "terms/stats/avg/min/max/sum/value_count/cardinality"
+          "note": "terms/stats/histogram/date_histogram 等 10 种；无 composite/nested/percentiles；date_histogram 只按 UTC"
         },
         {
           "name": "分片/副本",
@@ -129,7 +129,9 @@
         "nested/geo/suggest",
         "script 更新",
         "别名/鉴权",
-        "副本分片"
+        "副本分片",
+        "composite/percentiles 聚合",
+        "date_histogram 的非 UTC 时区/format"
       ]
     },
     {

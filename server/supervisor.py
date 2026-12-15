@@ -58,7 +58,7 @@ SERVICE_SPECS: tuple[dict, ...] = (
     {"name": "mongo", "label": "MongoDB", "kind": "文档库",
      "summary": "文档数据库：CRUD、聚合、索引、SCRAM 认证"},
     {"name": "es", "label": "Elasticsearch", "kind": "搜索",
-     "summary": "全文检索：索引、16 类 query、聚合、bulk"},
+     "summary": "全文检索：索引、18 类 query、10 种聚合、bulk"},
     {"name": "neo4j", "label": "Neo4j", "kind": "图库",
      "summary": "图数据库：Cypher 子集、事务、Bolt 5.0"},
     {"name": "pgwire", "label": "PostgreSQL", "kind": "关系库",
