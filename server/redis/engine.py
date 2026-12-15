@@ -48,10 +48,38 @@ CREATE INDEX IF NOT EXISTS idx_zset_score ON kv_zset(db, key, score, member);
 CREATE TABLE IF NOT EXISTS kv_stream(
     db INTEGER NOT NULL, key BLOB NOT NULL, ms INTEGER NOT NULL, seq INTEGER NOT NULL,
     fields BLOB NOT NULL, PRIMARY KEY(db, key, ms, seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kv_stream_group(
+    db INTEGER NOT NULL, key BLOB NOT NULL, group_name BLOB NOT NULL,
+    last_delivered_id BLOB NOT NULL, entries_read INTEGER,
+    PRIMARY KEY(db, key, group_name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kv_stream_consumer(
+    db INTEGER NOT NULL, key BLOB NOT NULL, group_name BLOB NOT NULL,
+    consumer BLOB NOT NULL, seen_time INTEGER NOT NULL, active_time INTEGER NOT NULL,
+    PRIMARY KEY(db, key, group_name, consumer)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kv_stream_pending(
+    db INTEGER NOT NULL, key BLOB NOT NULL, group_name BLOB NOT NULL,
+    consumer BLOB NOT NULL, id_ms INTEGER NOT NULL, id_seq INTEGER NOT NULL,
+    delivery_time INTEGER NOT NULL, delivery_count INTEGER NOT NULL,
+    PRIMARY KEY(db, key, group_name, consumer, id_ms, id_seq)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_stream_pending_id
+    ON kv_stream_pending(db, key, group_name, id_ms, id_seq);
 CREATE TABLE IF NOT EXISTS kv_ver(
     db INTEGER NOT NULL, key BLOB NOT NULL, ver INTEGER NOT NULL,
     PRIMARY KEY(db, key)) WITHOUT ROWID;
 """
+
+#: 键值数据表：DEL / SET 覆盖 / FLUSHDB / RENAME 都要整表清理或复制
+VALUE_TABLES = (
+    "kv_str", "kv_hash", "kv_list", "kv_set", "kv_zset", "kv_stream",
+    "kv_stream_group", "kv_stream_consumer", "kv_stream_pending",
+)
+
+#: Redis 7.4 实测文案（见 docs/realenv/redis.md）
+STREAM_GROUP_MISSING_KEY = (
+    "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE "
+    "you may want to use the MKSTREAM option to create an empty stream "
+    "automatically.")
+STREAM_BUSYGROUP = "BUSYGROUP Consumer Group name already exists"
 
 _INT_RE = re.compile(rb"^[+-]?[0-9]+$")
 
@@ -110,6 +138,11 @@ def parse_score(raw: bytes) -> float:
 
 def _glob(pattern: bytes, text: bytes) -> bool:
     return fnmatch.fnmatchcase(text.decode("latin-1"), pattern.decode("latin-1"))
+
+
+def _name(raw: bytes) -> str:
+    """错误文案里的 key / 组名：按 latin-1 回显，不丢字节。"""
+    return raw.decode("latin-1")
 
 
 def _norm_range(size: int, start: int, stop: int) -> tuple[int, int]:
@@ -216,14 +249,14 @@ class Engine:
             raise ReplyError(WRONGTYPE)
 
     def _drop(self, key: bytes) -> None:
-        for table in ("kv_str", "kv_hash", "kv_list", "kv_set", "kv_zset", "kv_stream"):
+        for table in VALUE_TABLES:
             self.conn.execute(f"DELETE FROM {table} WHERE db=? AND key=?", (self.db, key))
         self.conn.execute("DELETE FROM kv WHERE db=? AND key=?", (self.db, key))
         self._bump(key)
 
     def _reset(self, key: bytes, type_: str) -> None:
         """丢弃旧类型数据后，把 key 置为指定类型（用于 SET 覆盖）。"""
-        for table in ("kv_str", "kv_hash", "kv_list", "kv_set", "kv_zset", "kv_stream"):
+        for table in VALUE_TABLES:
             self.conn.execute(f"DELETE FROM {table} WHERE db=? AND key=?", (self.db, key))
         self.conn.execute(
             "INSERT INTO kv(db,key,type,expire_at) VALUES(?,?,?,NULL) "
@@ -313,7 +346,7 @@ class Engine:
 
     def flushdb(self) -> None:
         with self.tx():
-            for table in ("kv", "kv_str", "kv_hash", "kv_list", "kv_set", "kv_zset", "kv_stream"):
+            for table in ("kv", *VALUE_TABLES):
                 self.conn.execute(f"DELETE FROM {table} WHERE db=?", (self.db,))
 
     def rename(self, src: bytes, dst: bytes, nx: bool = False) -> bool:
@@ -336,7 +369,12 @@ class Engine:
         )
         for table, col in (("kv_str", "val"), ("kv_hash", "field,val"),
                            ("kv_list", "seq,val"), ("kv_set", "member"),
-                           ("kv_zset", "member,score"), ("kv_stream", "ms,seq,fields")):
+                           ("kv_zset", "member,score"),
+                           ("kv_stream", "ms,seq,fields"),
+                           ("kv_stream_group", "group_name,last_delivered_id,entries_read"),
+                           ("kv_stream_consumer", "group_name,consumer,seen_time,active_time"),
+                           ("kv_stream_pending", "group_name,consumer,id_ms,id_seq,"
+                                                 "delivery_time,delivery_count")):
             cols = ", ".join(part.strip() for part in col.split(","))
             self.conn.execute(
                 f"INSERT INTO {table}(db,key,{cols}) SELECT db,?,{cols} FROM {table} "
@@ -1229,6 +1267,11 @@ class Engine:
             raise ReplyError(WRONGTYPE)
         return True
 
+    def _has_groups(self, key: bytes) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM kv_stream_group WHERE db=? AND key=? LIMIT 1", (self.db, key)
+        ).fetchone() is not None
+
     def _last_stream_id(self, key: bytes) -> tuple[int, int]:
         row = self.conn.execute(
             "SELECT ms, seq FROM kv_stream WHERE db=? AND key=? "
@@ -1336,16 +1379,23 @@ class Engine:
                     (self.db, key, ms, seq),
                 )
                 removed += cur.rowcount
+                # 消息被删就不该再留在 PEL：否则 XREADGROUP 会投出空字段幽灵条目
+                self.conn.execute(
+                    "DELETE FROM kv_stream_pending WHERE db=? AND key=? "
+                    "AND id_ms=? AND id_seq=?",
+                    (self.db, key, ms, seq),
+                )
             if removed:
                 self._bump(key)
                 self._drop_if_empty_stream(key)
         return removed
 
     def _drop_if_empty_stream(self, key: bytes) -> None:
+        """空流默认删 key；但消费组还存在时保留（组元数据要向客户端可见）。"""
         row = self.conn.execute(
             "SELECT 1 FROM kv_stream WHERE db=? AND key=? LIMIT 1", (self.db, key)
         ).fetchone()
-        if row is None:
+        if row is None and not self._has_groups(key):
             self._drop(key)
 
     def xtrim(self, key: bytes, maxlen: int) -> int:
@@ -1365,5 +1415,318 @@ class Engine:
                     "DELETE FROM kv_stream WHERE db=? AND key=? AND ms=? AND seq=?",
                     (self.db, key, row["ms"], row["seq"]),
                 )
+                self.conn.execute(
+                    "DELETE FROM kv_stream_pending WHERE db=? AND key=? "
+                    "AND id_ms=? AND id_seq=?",
+                    (self.db, key, row["ms"], row["seq"]),
+                )
             self._bump(key)
+            self._drop_if_empty_stream(key)
         return len(rows)
+
+    # ------------------------------------------------------------ Stream 消费组
+    #
+    # 元数据单独落表：kv_stream_group / kv_stream_consumer / kv_stream_pending。
+    # last_delivered_id 存成 b"ms-seq"，与 RESP 形状一致；PEL 行按 (group, consumer)
+    # 归属，XDEL / XTRIM 删消息时同步删 PEL，避免投出字段为空的幽灵条目。
+
+    def _group_row(self, key: bytes, group: bytes) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT last_delivered_id, entries_read FROM kv_stream_group "
+            "WHERE db=? AND key=? AND group_name=?",
+            (self.db, key, group),
+        ).fetchone()
+
+    def _group_required(self, key: bytes, group: bytes) -> sqlite3.Row:
+        """XGROUP 子命令（除 CREATE/DESTROY）的 key + group 存在性检查。"""
+        row = self._fetch(key)
+        if row is None:
+            raise ReplyError(STREAM_GROUP_MISSING_KEY)
+        if row["type"] != "stream":
+            raise ReplyError(WRONGTYPE)
+        grow = self._group_row(key, group)
+        if grow is None:
+            raise ReplyError(
+                f"NOGROUP No such consumer group '{_name(group)}' "
+                f"for key name '{_name(key)}'")
+        return grow
+
+    @staticmethod
+    def _id_bytes(ms: int, seq: int) -> bytes:
+        return f"{ms}-{seq}".encode()
+
+    def _id_pair(self, raw: bytes) -> tuple[int, int]:
+        return self._parse_stream_id(raw, (0, 0))
+
+    def _group_last_id(self, key: bytes, id_spec: bytes) -> bytes:
+        if id_spec == b"$":
+            return self._id_bytes(*self._last_stream_id(key))
+        return self._id_bytes(*self._id_pair(id_spec))
+
+    def _touch_consumer(self, key: bytes, group: bytes, consumer: bytes) -> None:
+        now = now_ms()
+        self.conn.execute(
+            "INSERT INTO kv_stream_consumer"
+            "(db,key,group_name,consumer,seen_time,active_time) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(db,key,group_name,consumer) DO UPDATE SET "
+            "seen_time=excluded.seen_time, active_time=excluded.active_time",
+            (self.db, key, group, consumer, now, now),
+        )
+
+    def xgroup_create(self, key: bytes, group: bytes, id_spec: bytes,
+                      mkstream: bool = False) -> None:
+        with self.tx():
+            row = self._fetch(key)
+            if row is None:
+                if not mkstream:
+                    raise ReplyError(STREAM_GROUP_MISSING_KEY)
+                self._ensure(key, "stream")
+            elif row["type"] != "stream":
+                raise ReplyError(WRONGTYPE)
+            if self._group_row(key, group) is not None:
+                raise ReplyError(STREAM_BUSYGROUP)
+            self.conn.execute(
+                "INSERT INTO kv_stream_group"
+                "(db,key,group_name,last_delivered_id,entries_read) VALUES(?,?,?,?,NULL)",
+                (self.db, key, group, self._group_last_id(key, id_spec)),
+            )
+
+    def xgroup_destroy(self, key: bytes, group: bytes) -> int:
+        row = self._fetch(key)
+        if row is None:
+            raise ReplyError(STREAM_GROUP_MISSING_KEY)
+        if row["type"] != "stream":
+            raise ReplyError(WRONGTYPE)
+        if self._group_row(key, group) is None:
+            return 0
+        with self.tx():
+            self.conn.execute(
+                "DELETE FROM kv_stream_group WHERE db=? AND key=? AND group_name=?",
+                (self.db, key, group),
+            )
+            self.conn.execute(
+                "DELETE FROM kv_stream_consumer WHERE db=? AND key=? AND group_name=?",
+                (self.db, key, group),
+            )
+            self.conn.execute(
+                "DELETE FROM kv_stream_pending WHERE db=? AND key=? AND group_name=?",
+                (self.db, key, group),
+            )
+            self._drop_if_empty_stream(key)
+        return 1
+
+    def xgroup_createconsumer(self, key: bytes, group: bytes, consumer: bytes) -> int:
+        with self.tx():
+            self._group_required(key, group)
+            existed = self.conn.execute(
+                "SELECT 1 FROM kv_stream_consumer "
+                "WHERE db=? AND key=? AND group_name=? AND consumer=?",
+                (self.db, key, group, consumer),
+            ).fetchone() is not None
+            self._touch_consumer(key, group, consumer)
+        return 0 if existed else 1
+
+    def xgroup_delconsumer(self, key: bytes, group: bytes, consumer: bytes) -> int:
+        with self.tx():
+            self._group_required(key, group)
+            cur = self.conn.execute(
+                "DELETE FROM kv_stream_pending WHERE db=? AND key=? "
+                "AND group_name=? AND consumer=?",
+                (self.db, key, group, consumer),
+            )
+            pending = cur.rowcount
+            self.conn.execute(
+                "DELETE FROM kv_stream_consumer WHERE db=? AND key=? "
+                "AND group_name=? AND consumer=?",
+                (self.db, key, group, consumer),
+            )
+        return pending
+
+    def xgroup_setid(self, key: bytes, group: bytes, id_spec: bytes) -> None:
+        with self.tx():
+            self._group_required(key, group)
+            self.conn.execute(
+                "UPDATE kv_stream_group SET last_delivered_id=? "
+                "WHERE db=? AND key=? AND group_name=?",
+                (self._group_last_id(key, id_spec), self.db, key, group),
+            )
+
+    def _pel_add(self, key: bytes, group: bytes, consumer: bytes,
+                 ident: tuple[int, int], when: int) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO kv_stream_pending"
+            "(db,key,group_name,consumer,id_ms,id_seq,delivery_time,delivery_count) "
+            "VALUES(?,?,?,?,?,?,?,1)",
+            (self.db, key, group, consumer, ident[0], ident[1], when),
+        )
+
+    def _deliver_new(self, key: bytes, group: bytes, consumer: bytes,
+                     grow: sqlite3.Row, count: int | None,
+                     noack: bool) -> list[tuple[bytes, list[tuple[bytes, bytes]]]]:
+        last_ms, last_seq = self._id_pair(grow["last_delivered_id"])
+        sql = ("SELECT ms, seq, fields FROM kv_stream WHERE db=? AND key=? "
+               "AND (ms>? OR (ms=? AND seq>?)) ORDER BY ms, seq")
+        params: list[Any] = [self.db, key, last_ms, last_ms, last_seq]
+        if count is not None:
+            sql += " LIMIT ?"
+            params.append(max(count, 0))
+        rows = self.conn.execute(sql, params).fetchall()
+        if not rows:
+            return []
+        now = now_ms()
+        entries = []
+        last = (last_ms, last_seq)
+        for row in rows:
+            ident = (row["ms"], row["seq"])
+            last = ident
+            entries.append((self._id_bytes(*ident), _unpack_pairs(row["fields"])))
+            if not noack:
+                self._pel_add(key, group, consumer, ident, now)
+        self.conn.execute(
+            "UPDATE kv_stream_group SET last_delivered_id=? "
+            "WHERE db=? AND key=? AND group_name=?",
+            (self._id_bytes(*last), self.db, key, group),
+        )
+        return entries
+
+    def _replay_pending(self, key: bytes, group: bytes, consumer: bytes,
+                        raw_id: bytes, count: int | None
+                        ) -> list[tuple[bytes, list[tuple[bytes, bytes]]]]:
+        """按具体 id 读该消费者自己的 PEL，并递增 delivery_count。"""
+        after_ms, after_seq = self._id_pair(raw_id)
+        sql = ("SELECT p.id_ms, p.id_seq, s.fields FROM kv_stream_pending p "
+               "LEFT JOIN kv_stream s ON s.db=p.db AND s.key=p.key "
+               "AND s.ms=p.id_ms AND s.seq=p.id_seq "
+               "WHERE p.db=? AND p.key=? AND p.group_name=? AND p.consumer=? "
+               "AND (p.id_ms>? OR (p.id_ms=? AND p.id_seq>?)) "
+               "ORDER BY p.id_ms, p.id_seq")
+        params: list[Any] = [self.db, key, group, consumer,
+                             after_ms, after_ms, after_seq]
+        if count is not None:
+            sql += " LIMIT ?"
+            params.append(max(count, 0))
+        rows = self.conn.execute(sql, params).fetchall()
+        if not rows:
+            return []
+        now = now_ms()
+        entries = []
+        for row in rows:
+            ident = (row["id_ms"], row["id_seq"])
+            self.conn.execute(
+                "UPDATE kv_stream_pending SET delivery_time=?, "
+                "delivery_count=delivery_count+1 "
+                "WHERE db=? AND key=? AND group_name=? AND consumer=? "
+                "AND id_ms=? AND id_seq=?",
+                (now, self.db, key, group, consumer, *ident),
+            )
+            fields = _unpack_pairs(row["fields"]) if row["fields"] is not None else []
+            entries.append((self._id_bytes(*ident), fields))
+        return entries
+
+    def xreadgroup(self, requests: list[tuple[bytes, bytes]], group: bytes,
+                   consumer: bytes, count: int | None = None,
+                   noack: bool = False
+                   ) -> list[tuple[bytes, list[tuple[bytes, list[tuple[bytes, bytes]]]]]]:
+        out = []
+        with self.tx():
+            for key, raw_id in requests:
+                row = self._fetch(key)
+                if row is not None and row["type"] != "stream":
+                    raise ReplyError(WRONGTYPE)
+                if row is None or self._group_row(key, group) is None:
+                    raise ReplyError(
+                        f"NOGROUP No such key '{_name(key)}' or consumer group "
+                        f"'{_name(group)}' in XREADGROUP with GROUP option")
+                grow = self._group_row(key, group)
+                # Redis 即使没有新消息也会建消费者，这里保持一致
+                self._touch_consumer(key, group, consumer)
+                if raw_id == b">":
+                    entries = self._deliver_new(key, group, consumer, grow, count, noack)
+                else:
+                    entries = self._replay_pending(key, group, consumer, raw_id, count)
+                if entries:
+                    out.append((key, entries))
+        return out
+
+    def xack(self, key: bytes, group: bytes, ids: list[bytes]) -> int:
+        row = self._fetch(key)
+        if row is None:
+            return 0
+        if row["type"] != "stream":
+            raise ReplyError(WRONGTYPE)
+        if self._group_row(key, group) is None:
+            return 0
+        removed = 0
+        with self.tx():
+            for raw in ids:
+                ms, seq = self._id_pair(raw)
+                cur = self.conn.execute(
+                    "DELETE FROM kv_stream_pending WHERE db=? AND key=? "
+                    "AND group_name=? AND id_ms=? AND id_seq=?",
+                    (self.db, key, group, ms, seq),
+                )
+                removed += cur.rowcount
+        return removed
+
+    def xpending_summary(self, key: bytes, group: bytes):
+        """返回 ``(count, min_id|None, max_id|None, [(consumer, count), ...])``。"""
+        row = self._fetch(key)
+        if row is not None and row["type"] != "stream":
+            raise ReplyError(WRONGTYPE)
+        if row is None or self._group_row(key, group) is None:
+            raise ReplyError(
+                f"NOGROUP No such key '{_name(key)}' or consumer group '{_name(group)}'")
+        rows = self.conn.execute(
+            "SELECT id_ms, id_seq FROM kv_stream_pending WHERE db=? AND key=? "
+            "AND group_name=? ORDER BY id_ms, id_seq",
+            (self.db, key, group),
+        ).fetchall()
+        if not rows:
+            return 0, None, None, []
+        consumers = self.conn.execute(
+            "SELECT consumer, count(*) AS n FROM kv_stream_pending "
+            "WHERE db=? AND key=? AND group_name=? GROUP BY consumer ORDER BY consumer",
+            (self.db, key, group),
+        ).fetchall()
+        first, last = rows[0], rows[-1]
+        return (len(rows),
+                self._id_bytes(first["id_ms"], first["id_seq"]),
+                self._id_bytes(last["id_ms"], last["id_seq"]),
+                [(item["consumer"], int(item["n"])) for item in consumers])
+
+    def stream_group_overview(self, key: bytes) -> list[dict]:
+        """控制台只读视图：组 / 消费者 / pending 计数（不暴露 PEL 明细）。"""
+        if not self._stream_guard(key):
+            return []
+        groups = self.conn.execute(
+            "SELECT group_name, last_delivered_id FROM kv_stream_group "
+            "WHERE db=? AND key=? ORDER BY group_name",
+            (self.db, key),
+        ).fetchall()
+        out = []
+        for grow in groups:
+            consumers = self.conn.execute(
+                "SELECT c.consumer, c.seen_time, c.active_time, "
+                "(SELECT count(*) FROM kv_stream_pending p WHERE p.db=c.db AND p.key=c.key "
+                " AND p.group_name=c.group_name AND p.consumer=c.consumer) AS pending "
+                "FROM kv_stream_consumer c WHERE c.db=? AND c.key=? AND c.group_name=? "
+                "ORDER BY c.consumer",
+                (self.db, key, grow["group_name"]),
+            ).fetchall()
+            pending = self.conn.execute(
+                "SELECT count(*) AS n FROM kv_stream_pending "
+                "WHERE db=? AND key=? AND group_name=?",
+                (self.db, key, grow["group_name"]),
+            ).fetchone()
+            out.append({
+                "group": grow["group_name"],
+                "last_delivered_id": grow["last_delivered_id"],
+                "pending": int(pending["n"]),
+                "consumers": [
+                    {"consumer": item["consumer"], "pending": int(item["pending"]),
+                     "seen_time": int(item["seen_time"]),
+                     "active_time": int(item["active_time"])}
+                    for item in consumers
+                ],
+            })
+        return out

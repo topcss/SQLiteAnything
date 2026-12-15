@@ -1,22 +1,41 @@
-"""Stream 命令族：XADD / XLEN / XRANGE / XREVRANGE / XREAD / XDEL / XTRIM。
+"""Stream 命令族：XADD / XLEN / XRANGE / XREVRANGE / XREAD / XDEL / XTRIM
+以及消费组第一批：XGROUP / XREADGROUP / XACK / XPENDING（summary）。
 
 engine 里的条目形如 ``(id_bytes, [(field, value), ...])``，这里负责 RESP 形状
 （``[id, [field, value, ...]]``）与参数校验。engine 解析 id 时直接 ``int()``，
 非法输入会抛 ``ValueError``（最终变成 `ERR internal error`），因此命令层先按
 格式校验 id，把错误转成 Redis 语义的 ``ReplyError``。
+
+消费组语义与 ``redis:7.4`` 对齐（错误文案、``>`` 与具体 id 的投递规则）；
+第二批（XPENDING extended / XCLAIM / XAUTOCLAIM / XINFO / BLOCK）见
+``docs/redis.md`` 第 5 节，本层对未实现的形式显式报错，不返回假数据。
 """
 from __future__ import annotations
 
 import re
 from typing import Callable
 
-from ...resp import ReplyError
+from ...resp import ReplyError, Simple
 from ..util import check, check_min, parse_int, wrong_args
 
 UNBALANCED_XREAD = (
     "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' "
     "must be specified.")
+UNBALANCED_XREADGROUP = (
+    "ERR Unbalanced 'xreadgroup' list of streams: for each stream key an ID or "
+    "'>' must be specified.")
 INVALID_ID = "ERR Invalid stream ID specified as stream command argument"
+XREADGROUP_DOLLAR = (
+    "ERR The $ ID is meaningless in the context of XREADGROUP: you want to read "
+    "the history of this consumer by specifying a proper ID, or use the > ID to "
+    "get new messages. The $ ID would just return an empty result set.")
+XREADGROUP_PLUS = (
+    "ERR The + ID is meaningless in the context of XREADGROUP: you want to read "
+    "the history of this consumer by specifying a proper ID, or use the > ID to "
+    "get new messages. The + ID would just return an empty result set.")
+XPENDING_EXTENDED = (
+    "ERR XPENDING extended form is not supported by SQLiteAnything yet; "
+    "only the summary form (XPENDING key group) is available")
 
 _ID_RE = re.compile(rb"^[0-9]+(?:-[0-9]+)?$")
 
@@ -193,6 +212,141 @@ def cmd_xtrim(sess, args: list[bytes]):
     return sess.engine.xtrim(args[0], maxlen)
 
 
+def _check_group_id(raw: bytes) -> None:
+    """XGROUP CREATE / SETID 的 id：``$`` 或严格 ``ms[-seq]``。"""
+    if raw == b"$":
+        return
+    _check_stream_id(raw)
+
+
+def _check_xreadgroup_id(raw: bytes) -> None:
+    """XREADGROUP 的 id：``>`` 或严格 ``ms[-seq]``；``$``/``+`` 有专门文案。"""
+    if raw == b"$":
+        raise ReplyError(XREADGROUP_DOLLAR)
+    if raw == b"+":
+        raise ReplyError(XREADGROUP_PLUS)
+    if raw != b">":
+        _check_stream_id(raw)
+
+
+def _xgroup_arity(sub: bytes) -> ReplyError:
+    """真实 Redis 的复合命令名：``xgroup|create``。"""
+    return wrong_args("xgroup|" + sub.decode("latin-1").lower())
+
+
+def _xgroup_bad_sub(sub_raw: bytes) -> ReplyError:
+    return ReplyError(
+        f"ERR unknown subcommand or wrong number of arguments for "
+        f"'{sub_raw.decode('latin-1')}'. Try XGROUP HELP.")
+
+
+def cmd_xgroup(sess, args: list[bytes]):
+    """XGROUP CREATE|DESTROY|CREATECONSUMER|DELCONSUMER|SETID ..."""
+    check_min(args, 1, "xgroup")
+    sub = args[0].upper()
+    if sub == b"CREATE":
+        if len(args) < 4:
+            raise _xgroup_arity(sub)
+        mkstream = False
+        if len(args) == 5:
+            if args[4].upper() != b"MKSTREAM":
+                raise _xgroup_bad_sub(args[0])
+            mkstream = True
+        elif len(args) > 5:
+            raise _xgroup_bad_sub(args[0])
+        _check_group_id(args[3])
+        sess.engine.xgroup_create(args[1], args[2], args[3], mkstream)
+        return Simple("OK")
+    if sub == b"DESTROY":
+        if len(args) != 3:
+            raise _xgroup_arity(sub)
+        return sess.engine.xgroup_destroy(args[1], args[2])
+    if sub == b"CREATECONSUMER":
+        if len(args) != 4:
+            raise _xgroup_arity(sub)
+        return sess.engine.xgroup_createconsumer(args[1], args[2], args[3])
+    if sub == b"DELCONSUMER":
+        if len(args) != 4:
+            raise _xgroup_arity(sub)
+        return sess.engine.xgroup_delconsumer(args[1], args[2], args[3])
+    if sub == b"SETID":
+        if len(args) < 4:
+            raise _xgroup_arity(sub)
+        if len(args) > 4:
+            raise _xgroup_bad_sub(args[0])
+        _check_group_id(args[3])
+        sess.engine.xgroup_setid(args[1], args[2], args[3])
+        return Simple("OK")
+    raise ReplyError(
+        f"ERR unknown subcommand '{args[0].decode('latin-1')}'. Try XGROUP HELP.")
+
+
+def cmd_xreadgroup(sess, args: list[bytes]):
+    """XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS key... id..."""
+    check_min(args, 6, "xreadgroup")
+    group: bytes | None = None
+    consumer = b""
+    count: int | None = None
+    noack = False
+    index = 0
+    found = False
+    while index < len(args):
+        token = args[index].upper()
+        if token == b"COUNT" and index + 1 < len(args):
+            count = parse_int(args[index + 1])
+            index += 2
+        elif token == b"BLOCK" and index + 1 < len(args):
+            parse_int(args[index + 1])  # 与 XREAD 一致：不真正阻塞，仅校验格式
+            index += 2
+        elif token == b"NOACK":
+            noack = True
+            index += 1
+        elif token == b"GROUP" and index + 2 < len(args):
+            group, consumer = args[index + 1], args[index + 2]
+            index += 3
+        elif token == b"STREAMS":
+            index += 1
+            found = True
+            break
+        else:
+            raise ReplyError("ERR syntax error")
+    if not found or group is None:
+        raise wrong_args("xreadgroup")
+    rest = args[index:]
+    if len(rest) < 2:
+        raise wrong_args("xreadgroup")
+    if len(rest) % 2:
+        raise ReplyError(UNBALANCED_XREADGROUP)
+    half = len(rest) // 2
+    keys, ids = rest[:half], rest[half:]
+    for raw in ids:
+        _check_xreadgroup_id(raw)
+    out = sess.engine.xreadgroup(list(zip(keys, ids)), group, consumer, count, noack)
+    if not out:
+        return None
+    shaped = [[key, _flatten(entries)] for key, entries in out]
+    if sess.resp_version >= 3:
+        return {key: entries for key, entries in shaped}
+    return shaped
+
+
+def cmd_xack(sess, args: list[bytes]):
+    """XACK key group id... —— 删 PEL 行，返回实际确认的条数。"""
+    check_min(args, 3, "xack")
+    for raw in args[2:]:
+        _check_stream_id(raw)
+    return sess.engine.xack(args[0], args[1], args[2:])
+
+
+def cmd_xpending(sess, args: list[bytes]):
+    """XPENDING key group —— 只支持 summary；extended 形式明确报错。"""
+    check_min(args, 2, "xpending")
+    if len(args) != 2:
+        raise ReplyError(XPENDING_EXTENDED)
+    count, low, high, consumers = sess.engine.xpending_summary(args[0], args[1])
+    return [count, low, high, [[name, num] for name, num in consumers]]
+
+
 COMMANDS: dict[bytes, Callable] = {
     b"XADD": cmd_xadd,
     b"XLEN": cmd_xlen,
@@ -201,4 +355,8 @@ COMMANDS: dict[bytes, Callable] = {
     b"XREAD": cmd_xread,
     b"XDEL": cmd_xdel,
     b"XTRIM": cmd_xtrim,
+    b"XGROUP": cmd_xgroup,
+    b"XREADGROUP": cmd_xreadgroup,
+    b"XACK": cmd_xack,
+    b"XPENDING": cmd_xpending,
 }

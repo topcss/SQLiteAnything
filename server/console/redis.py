@@ -216,6 +216,18 @@ def _key_detail(middleware, request: Request) -> HttpResponse:
                 for entry_id, fields in entries
             ]
             detail["length"] = len(entries)
+            detail["groups"] = [
+                {"group": _text(group["group"]),
+                 "lastDeliveredId": _text(group["last_delivered_id"]),
+                 "pending": group["pending"],
+                 "consumers": [
+                     {"consumer": _text(item["consumer"]),
+                      "pending": item["pending"],
+                      "seenTime": item["seen_time"],
+                      "activeTime": item["active_time"]}
+                     for item in group["consumers"]]}
+                for group in engine.stream_group_overview(key)
+            ]
         else:
             detail["value"] = None
         return ok(detail)

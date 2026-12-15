@@ -6,6 +6,7 @@ xread() 还会把 nil 统一转成 []，所以"无数据返回 None"用裸 socke
 from __future__ import annotations
 
 import socket
+import sqlite3
 import unittest
 
 import redis
@@ -281,6 +282,292 @@ class StreamCase(unittest.TestCase):
                 self.assertEqual(reply[0][1], [[second, [b"f", b"v2"]]])
             self.assertEqual(r.xdel("s", first), 1)
             self.assertEqual(r.xtrim("s", maxlen=0), 1)
+
+
+class StreamGroupCase(unittest.TestCase):
+    """消费组第一批：XGROUP / XREADGROUP / XACK / XPENDING(summary)。
+
+    ``delivery_count`` 只在 XPENDING extended 里可见（第二批未做），所以重复读
+    的计数断言直接查 SQLite 存储，其余行为一律走客户端。
+    """
+
+    def test_xgroup_create_requires_key_or_mkstream(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.xgroup_create("absent", "g", "0")
+            self.assertTrue(str(ctx.exception).startswith(
+                "The XGROUP subcommand requires the key to exist"), str(ctx.exception))
+            self.assertIn("MKSTREAM", str(ctx.exception))
+            self.assertEqual(r.exists("absent"), 0)
+
+            self.assertTrue(r.xgroup_create("st", "g", "0", mkstream=True))
+            self.assertEqual(r.type("st").decode(), "stream")
+            self.assertEqual(r.xlen("st"), 0)
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.xgroup_create("st", "g", "0")
+            self.assertEqual(str(ctx.exception), "BUSYGROUP Consumer Group name already exists")
+
+    def test_xgroup_create_dollar_and_setid(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            first = r.xadd("st", {"f": "v1"})
+            r.xgroup_create("st", "g", "$")
+            second = r.xadd("st", {"f": "v2"})
+            got = r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual([entry[0] for entry in got[0][1]], [second])
+            self.assertNotIn(first, [entry[0] for entry in got[0][1]])
+
+            self.assertTrue(r.xgroup_setid("st", "g", "0"))
+            again = r.xreadgroup("g", "c2", {"st": ">"})
+            self.assertEqual([entry[0] for entry in again[0][1]], [first, second])
+            self.assertTrue(r.xgroup_setid("st", "g", "$"))
+            self.assertEqual(r.xreadgroup("g", "c3", {"st": ">"}), [])
+
+            r.xadd("st", {"f": "v3"})
+            r.xgroup_setid("st", "g", "0")
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.xgroup_setid("st", "nogroup", "0")
+            self.assertEqual(str(ctx.exception),
+                             "NOGROUP No such consumer group 'nogroup' for key name 'st'")
+            with self.assertRaises(redis.ResponseError):
+                r.xgroup_setid("absent", "g", "0")
+
+    def test_xgroup_destroy(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.xadd("st", {"f": "v"})
+            r.xgroup_create("st", "g", "0")
+            r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual(r.xgroup_destroy("st", "g"), 1)
+            self.assertEqual(r.xgroup_destroy("st", "g"), 0)  # 组不存在
+            with self.assertRaises(redis.ResponseError):
+                r.execute_command("XPENDING", "st", "g")
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.xgroup_destroy("absent", "g")
+            self.assertIn("requires the key to exist", str(ctx.exception))
+            # 组的 PEL 随组一起消失：同 id 重建组后 pending 为 0
+            r.xgroup_create("st", "g", "0")
+            self.assertEqual(r.xpending("st", "g"), {
+                "pending": 0, "min": None, "max": None, "consumers": []})
+
+    def test_xgroup_consumers(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.xadd("st", {"f": "v"})
+            r.xgroup_create("st", "g", "0")
+            self.assertEqual(r.xgroup_createconsumer("st", "g", "c1"), 1)
+            self.assertEqual(r.xgroup_createconsumer("st", "g", "c1"), 0)
+            r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual(r.xgroup_delconsumer("st", "g", "c1"), 1)
+            self.assertEqual(r.xpending("st", "g")["pending"], 0)
+            self.assertEqual(r.xgroup_delconsumer("st", "g", "c1"), 0)
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.xgroup_createconsumer("st", "nogroup", "c2")
+            self.assertEqual(str(ctx.exception),
+                             "NOGROUP No such consumer group 'nogroup' for key name 'st'")
+
+    def test_xreadgroup_new_messages_and_pel(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            for seq in range(1, 5):
+                r.execute_command("XADD", "st", f"{seq}-0", "f", f"v{seq}")
+            r.xgroup_create("st", "g", "0")
+            got = r.xreadgroup("g", "c1", {"st": ">"}, count=2)
+            self.assertEqual([entry[0] for entry in got[0][1]], [b"1-0", b"2-0"])
+            summary = r.xpending("st", "g")
+            self.assertEqual(summary["pending"], 2)
+            self.assertEqual(summary["min"], b"1-0")
+            self.assertEqual(summary["max"], b"2-0")
+            self.assertEqual(summary["consumers"],
+                             [{"name": b"c1", "pending": 2}])
+
+            got = r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual([entry[0] for entry in got[0][1]], [b"3-0", b"4-0"])
+            self.assertEqual(r.xreadgroup("g", "c1", {"st": ">"}), [])
+            self.assertEqual(r.xpending("st", "g")["pending"], 4)
+
+            # 另一个消费者从 $ 开始：只投递新消息
+            r.xgroup_create("st", "g2", "$")
+            r.xadd("st", {"f": "new"})
+            got = r.xreadgroup("g2", "c2", {"st": ">"})
+            self.assertEqual(len(got[0][1]), 1)
+
+    def test_xreadgroup_repeat_read_increments_delivery_count(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("XADD", "st", "1-0", "f", "v1")
+            r.xgroup_create("st", "g", "0")
+            r.xreadgroup("g", "c1", {"st": ">"})
+            for _ in range(2):
+                got = r.xreadgroup("g", "c1", {"st": "0"})
+                self.assertEqual([entry[0] for entry in got[0][1]], [b"1-0"])
+            # 只返回该消费者自己的 PEL
+            r.xgroup_createconsumer("st", "g", "c2")
+            self.assertEqual(r.xreadgroup("g", "c2", {"st": "0"}), [])
+            conn = sqlite3.connect(srv.middleware.path)
+            try:
+                row = conn.execute(
+                    "SELECT consumer, delivery_count FROM kv_stream_pending").fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(row, [(b"c1", 3)])
+
+    def test_xreadgroup_noack_does_not_write_pel(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("XADD", "st", "1-0", "f", "v1")
+            r.xgroup_create("st", "g", "0")
+            got = r.xreadgroup("g", "c1", {"st": ">"}, noack=True)
+            self.assertEqual([entry[0] for entry in got[0][1]], [b"1-0"])
+            self.assertEqual(r.xpending("st", "g")["pending"], 0)
+            # last_delivered 仍然前进：别的消费者读不到这条
+            self.assertEqual(r.xreadgroup("g", "c2", {"st": ">"}), [])
+
+    def test_xack(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            for seq in range(1, 4):
+                r.execute_command("XADD", "st", f"{seq}-0", "f", "v")
+            r.xgroup_create("st", "g", "0")
+            r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual(r.xack("st", "g", "1-0", "1-0"), 1)
+            self.assertEqual(r.xack("st", "g", "9-9"), 0)
+            self.assertEqual(r.xpending("st", "g")["pending"], 2)
+            self.assertEqual(r.xack("st", "absent", "1-0"), 0)
+            self.assertEqual(r.xack("st", "nogroup", "2-0"), 0)
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XACK", "st", "g", "bad-id")
+            self.assertIn("Invalid stream ID", str(ctx.exception))
+
+    def test_pending_cleanup_on_xdel_and_xtrim(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            for seq in range(1, 4):
+                r.execute_command("XADD", "st", f"{seq}-0", "f", "v")
+            r.xgroup_create("st", "g", "0")
+            r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual(r.xpending("st", "g")["pending"], 3)
+            self.assertEqual(r.xdel("st", "1-0"), 1)
+            self.assertEqual(r.xpending("st", "g")["pending"], 2)
+            self.assertEqual(r.xtrim("st", maxlen=1), 1)
+            self.assertEqual(r.xpending("st", "g")["pending"], 1)
+            # 消息清空但组还在：XPENDING / XADD 仍可用
+            self.assertEqual(r.xlen("st"), 1)
+            self.assertEqual(r.xtrim("st", maxlen=0), 1)
+            self.assertEqual(r.xlen("st"), 0)
+            self.assertEqual(r.xpending("st", "g")["pending"], 0)
+            self.assertIsNotNone(r.xadd("st", {"f": "after-trim"}))
+            got = r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertEqual(len(got[0][1]), 1)
+
+    def test_xpending_empty_raw_shape(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.xgroup_create("st", "g", "0", mkstream=True)
+            self.assertEqual(r.xpending("st", "g"), {
+                "pending": 0, "min": None, "max": None, "consumers": []})
+            with RawConn(srv.port) as raw:
+                self.assertEqual(raw.cmd("XPENDING", "st", "g"),
+                                 [b":0", b"$-1", b"$-1", []])
+            for seq in range(1, 4):
+                r.execute_command("XADD", "st", f"{seq}-0", "f", "v")
+            r.xreadgroup("g", "c1", {"st": ">"}, count=2)
+            with RawConn(srv.port) as raw:
+                self.assertEqual(
+                    raw.cmd("XPENDING", "st", "g"),
+                    [b":2", b"1-0", b"2-0", [[b"c1", b":2"]]])
+
+    def test_group_error_paths(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("XADD", "st", "1-0", "f", "v")
+            r.xgroup_create("st", "g", "0")
+            cases = [
+                (("XREADGROUP", "GROUP", "nog", "c", "STREAMS", "st", ">"),
+                 "NOGROUP No such key 'st' or consumer group 'nog' "
+                 "in XREADGROUP with GROUP option"),
+                (("XREADGROUP", "GROUP", "g", "c", "STREAMS", "absent", ">"),
+                 "NOGROUP No such key 'absent' or consumer group 'g' "
+                 "in XREADGROUP with GROUP option"),
+                (("XPENDING", "st", "nog"),
+                 "NOGROUP No such key 'st' or consumer group 'nog'"),
+                (("XPENDING", "absent", "g"),
+                 "NOGROUP No such key 'absent' or consumer group 'g'"),
+            ]
+            for argv, expected in cases:
+                with self.assertRaises(redis.ResponseError) as ctx:
+                    r.execute_command(*argv)
+                self.assertEqual(str(ctx.exception), expected)
+
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS", "st", "$")
+            self.assertIn("The $ ID is meaningless", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS", "st", "+")
+            self.assertIn("The + ID is meaningless", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS", "st", "bad")
+            self.assertIn("Invalid stream ID", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS", "st")
+            self.assertIn("wrong number of arguments for 'xreadgroup'", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS",
+                                  "st", "1-0", "st")
+            self.assertIn("Unbalanced 'xreadgroup' list of streams", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "GROUP", "g", "c", "BOGUS",
+                                  "STREAMS", "st", ">")
+            self.assertEqual("syntax error", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XREADGROUP", "STREAMS", "st", ">")
+            self.assertIn("wrong number of arguments for 'xreadgroup'", str(ctx.exception))
+
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XGROUP", "CREATE", "st", "g", "0", "WAT")
+            self.assertIn("unknown subcommand or wrong number of arguments for 'CREATE'",
+                          str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XGROUP", "WAT", "st", "g")
+            self.assertEqual("unknown subcommand 'WAT'. Try XGROUP HELP.", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XGROUP", "CREATE", "st", "g2")
+            self.assertIn("wrong number of arguments for 'xgroup|create'", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XGROUP", "DESTROY", "st", "g", "extra")
+            self.assertIn("wrong number of arguments for 'xgroup|destroy'", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XGROUP", "CREATE", "st", "g3", "*")
+            self.assertIn("Invalid stream ID", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                r.execute_command("XPENDING", "st", "g", "-", "+", "1")
+            self.assertIn("XPENDING extended form is not supported", str(ctx.exception))
+
+            # 类型错误优先于 NOGROUP
+            r.set("str", "v")
+            for argv in (("XGROUP", "CREATE", "str", "g", "0"),
+                         ("XREADGROUP", "GROUP", "g", "c", "STREAMS", "str", ">"),
+                         ("XPENDING", "str", "g"),
+                         ("XACK", "str", "g", "1-0")):
+                with self.assertRaises(redis.ResponseError) as ctx:
+                    r.execute_command(*argv)
+                self.assertEqual(
+                    "WRONGTYPE Operation against a key holding the wrong kind of value",
+                    str(ctx.exception))
+
+    def test_xreadgroup_resp3_map(self):
+        with RedisTestServer() as srv:
+            r = srv.client(protocol=3)
+            ident = r.execute_command("XADD", "st", "1-0", "f", "v1")
+            r.xgroup_create("st", "g", "0")
+            got = r.xreadgroup("g", "c1", {"st": ">"})
+            self.assertIsInstance(got, dict)
+            self.assertIn(b"st", got)
+            self.assertEqual(got[b"st"], [[(ident, {b"f": b"v1"})]])
+            self.assertEqual(r.xreadgroup("g", "c1", {"st": ">"}), {})
+            summary = r.execute_command("XPENDING", "st", "g")
+            self.assertEqual(summary["pending"], 1)
 
 
 def _as_id(raw: bytes) -> tuple[int, int]:

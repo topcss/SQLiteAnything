@@ -22,13 +22,13 @@
 |---|---|
 | 定位 | Redis 协议的**服务端实现**，数据落 SQLite 单文件 |
 | 协议 | RESP2（默认）/ RESP3（`HELLO 3`） |
-| 命令数 | 136 条（另有会话级 `QUIT`） |
+| 命令数 | 140 条（另有会话级 `QUIT`） |
 | 存储 | 一个 `redis.db`，WAL 模式 |
 | 依赖 | 运行零第三方依赖；测试需要 `redis`（redis-py） |
-| 用例 | 106 个，全部通过真实客户端 + 裸 socket |
-| 覆盖率 | 引擎 96%，命令族 93%–99%，整体 88% |
+| 用例 | 118 个，全部通过真实客户端 + 裸 socket |
+| 覆盖率 | 引擎 96%，命令族 93%–98%，整体 80%（本机缺非 Redis 客户端，见 8.3） |
 | 适用 | 单机、中小流量、开发/测试环境、边缘业务、把 Redis 当"基础设施之一"而非核心集群 |
-| 不适用 | 需要主从/集群、Lua 脚本、Stream 消费组、超高写入 QPS 的场景 |
+| 不适用 | 需要主从/集群、Lua 脚本、Stream 消费组第二批（`XCLAIM`/`XAUTOCLAIM`/`XINFO`/`BLOCK`）、超高写入 QPS 的场景 |
 
 **一句话**：把 Redis 的命令语义和线协议搬到一个进程里，底下换成 SQLite，省掉一个必须安装、监控、升级的服务。
 
@@ -139,7 +139,7 @@ RESP3 下几个命令的**返回形状**与 RESP2 不同，已按真实 Redis �
 
 ## 4. 命令支持
 
-共 **136 条**（`COMMAND COUNT` 返回此数），按类别如下。
+共 **140 条**（`COMMAND COUNT` 返回此数），按类别如下。
 
 ### 4.1 连接与服务（14）
 
@@ -222,13 +222,20 @@ RESP3 下几个命令的**返回形状**与 RESP2 不同，已按真实 Redis �
 | `ZPOPMIN` / `ZPOPMAX [count]` | 不带 count 两种协议都返回扁平 `[member, score]`；带 count 时 RESP2 扁平、RESP3 二元组数组 |
 | `ZRANDMEMBER [count [WITHSCORES]]` / `ZSCAN` | — |
 
-### 4.8 Stream（7）
+### 4.8 Stream（11）
 
 `XADD key [NOMKSTREAM] [MAXLEN [~|=] n [LIMIT n]] id field value ...`、`XLEN`、`XRANGE`、`XREVRANGE`、`XREAD [COUNT n] [BLOCK ms] STREAMS key... id...`、`XDEL`、`XTRIM key MAXLEN n`。
 
+消费组（第一批，语义对照 `redis:7.4` 实测）：
+
+- `XGROUP CREATE key group id|$ [MKSTREAM]`、`XGROUP DESTROY key group`、`XGROUP CREATECONSUMER key group consumer`、`XGROUP DELCONSUMER key group consumer`、`XGROUP SETID key group id|$`。组/消费者/`last-delivered-id` 落 SQLite，重启保留。
+- `XREADGROUP GROUP group consumer [COUNT n] [NOACK] STREAMS key... id...`：`>` 投递 `last-delivered-id` 之后的新消息并写 PEL；具体 id 只读该消费者自己的 PEL，`delivery_count` 递增；`NOACK` 不写 PEL。
+- `XACK key group id...` 删 PEL 行并返回实际确认条数；`XPENDING key group` 只做 summary（count、min/max id、每消费者条数）。
+- 错误文案对齐真实 Redis：`BUSYGROUP`、`NOGROUP`、`Invalid stream ID`、`XGROUP CREATE` 的 MKSTREAM 提示；key 类型不对先报 `WRONGTYPE`。
+
 - `XADD` 支持 `*`、`ms-seq`、`ms-*` 三种 ID 写法。
-- `XREAD` 不阻塞：带 `BLOCK` 时若无新数据直接返回 nil。
-- 不支持消费组（`XGROUP` 等）。
+- `XREAD` 不阻塞：带 `BLOCK` 时若无新数据直接返回 nil；`XREADGROUP` 同样只校验 `BLOCK` 参数、不阻塞。
+- 消费组第二批（`XPENDING` extended、`XCLAIM`、`XAUTOCLAIM`、`XINFO`、`BLOCK`）未实现，见第 5 节。
 
 ### 4.9 事务（5）
 
@@ -253,12 +260,13 @@ RESP3 下几个命令的**返回形状**与 RESP2 不同，已按真实 Redis �
 | 能力 | 现状 | 建议 |
 |---|---|---|
 | `EVAL` / `EVALSHA` / `SCRIPT` | 不支持，返回 unknown command | 把逻辑放到应用层 |
-| Stream 消费组 `XGROUP/XREADGROUP/XACK/XPENDING` | 不支持 | 自行用 offset 表实现消费位点 |
+| Stream 消费组第二批：`XPENDING` extended、`XCLAIM`、`XAUTOCLAIM`、`XINFO GROUPS/CONSUMERS/STREAM` | 不支持；`XPENDING` 带额外参数报错，其它命令按 unknown command | 交换/超时迁移在应用层做 |
+| `XGROUP CREATE ... ENTRIESREAD n` / `XGROUP SETID ... ENTRIESREAD n` | 不支持，报 `unknown subcommand or wrong number of arguments` | 只为 lag 统计服务，暂不需要 |
 | `CLUSTER` / `SENTINEL` / `REPLICAOF` / `PSYNC` / `WAIT` | 不支持 | 单机使用；需要多机请换真实 Redis |
 | `ZRANGE ... BYSCORE/BYLEX` | 不支持（报错） | 用 `ZRANGEBYSCORE` |
 | `ZADD INCR` 与 `GT/LT` 组合 | 语义有偏差 | 避免组合使用 |
 | `BLPOP/BRPOP` | 轮询实现，`timeout=0` 上限 5 秒 | 小延迟可接受；高精度用轮询客户端 |
-| `XREAD BLOCK` | 不阻塞，立即返回 nil | 客户端自行轮询 |
+| `XREAD BLOCK` / `XREADGROUP BLOCK` | 不阻塞，立即返回 nil | 客户端自行轮询 |
 | ACL / 多用户 | 只有单密码 | 用 `--bind` 限制来源 |
 | `maxmemory` / 淘汰策略 / LRU | 无内存上限 | 依赖磁盘容量 |
 | Keyspace notifications | 无 | 应用层事件 |
@@ -326,12 +334,17 @@ kv_list(db, key, seq, val)                   -- seq 为整数，双端 push/pop
 kv_set(db, key, member)
 kv_zset(db, key, member, score)              -- 索引 (db,key,score,member)
 kv_stream(db, key, ms, seq, fields)          -- fields 为长度前缀编码
+kv_stream_group(db, key, group_name, last_delivered_id, entries_read)
+kv_stream_consumer(db, key, group_name, consumer, seen_time, active_time)
+kv_stream_pending(db, key, group_name, consumer, id_ms, id_seq,
+                  delivery_time, delivery_count)  -- 索引 (db,key,group,id_ms,id_seq)
 kv_ver(db, key, ver)                         -- WATCH 版本号
 ```
 
 - 所有 key / 值以 **BLOB** 存储，二进制安全。
 - `WITHOUT ROWID` 减少一层间接；zset 额外按 `(db,key,score,member)` 建索引支持范围查询。
 - 逻辑库用 `db` 列隔离，`SELECT` 只改会话的 `db` 值。
+- 消费组元数据（组、消费者、PEL）独立建表；`last_delivered_id` 存 `ms-seq` 文本，PEL 主键 `(db, key, group_name, consumer, id_ms, id_seq)`。
 
 ### 6.5 原子性与事务
 
@@ -365,6 +378,9 @@ kv_ver(db, key, ver)                         -- WATCH 版本号
 ```
 
 实现简单、无惊群，但精度是 20ms 级。
+
+`XREAD` / `XREADGROUP` 不做真正阻塞：`BLOCK` 只校验参数，没有新消息时立即返回 nil
+（消费组第二批再接事件驱动，见第 5 节）。
 
 ### 6.9 协议实现要点
 
@@ -418,14 +434,14 @@ Windows 下 `SO_REUSEADDR` 会允许两个进程绑定同一端口，本项目�
 ### 8.1 运行
 
 ```bash
-python -m unittest discover -s tests -t .     # 全部 245 个用例
+python -m unittest discover -s tests -t .     # 全部 3288 个用例（含 e2e；缺客户端/容器时跳过）
 python -m unittest tests.redis.test_server -v # 仅服务级
 python run_tests.py                           # 用例 + 覆盖率
 ```
 
 测试依赖：`pip install redis`（redis-py 8.2）。
 
-### 8.2 用例分布（Redis 部分 106 个）
+### 8.2 用例分布（Redis 部分 118 个）
 
 | 文件 | 用例数 | 重点 |
 |---|---|---|
@@ -435,7 +451,7 @@ python run_tests.py                           # 用例 + 覆盖率
 | `tests/redis/test_list.py` | 20 | 双端 push/pop、负索引、LREM 三种 count、LPOS、RPOPLPUSH/LMOVE、BLPOP 立即返回与超时 |
 | `tests/redis/test_set.py` | 10 | 交并差、SMOVE、SPOP/SRANDMEMBER、SSCAN |
 | `tests/redis/test_zset.py` | 15 | ZADD 全标志、ZRANGE 的 REV/WITHSCORES/LIMIT、开区间、ZPOP、RESP3 形状 |
-| `tests/redis/test_stream.py` | 17 | XADD ID 规则、MAXLEN、XRANGE/XREAD、XDEL/XTRIM、RESP3 map |
+| `tests/redis/test_stream.py` | 29 | XADD ID 规则、MAXLEN、XRANGE/XREAD、XDEL/XTRIM、RESP3 map；消费组创建/销毁/消费者、`>` 与 PEL、重复读、NOACK、ACK、PEL 清理、错误文案 |
 
 ### 8.3 覆盖率（`coverage`，行覆盖）
 
@@ -447,11 +463,11 @@ python run_tests.py                           # 用例 + 覆盖率
 | `server/redis/commands/hash.py` | 98% | — |
 | `server/redis/commands/list.py` | 98% | — |
 | `server/redis/commands/set.py` | 99% | — |
-| `server/redis/commands/stream.py` | 95% | — |
-| `server/redis/core.py` | 68% | `CONFIG`、`CLIENT LIST/INFO`、`RESET`、`FLUSHALL`、`TIME`、`TOUCH` 等低频运维分支，以及 `INFO` 的部分文本 |
+| `server/redis/commands/stream.py` | 94% | 少量错误分支（SETID/ENTRIESREAD 组合、空 PEL 展示） |
+| `server/redis/core.py` | 67% | `CONFIG`、`CLIENT LIST/INFO`、`RESET`、`FLUSHALL`、`TIME`、`TOUCH` 等低频运维分支，以及 `INFO` 的部分文本 |
 | `server/resp.py` | 82% | 协议错误与内联引号边界 |
 | `server/daemon.py` | 78% | 异常断开、优雅退出分支 |
-| 整体 | 88% | — |
+| 整体 | 80% | 本机只装了 `redis` 客户端，841 个用例跳过（ES/Neo4j/Mongo/Kafka 等），整体比例低于装齐依赖时的 88% |
 
 > 覆盖率不是目标。这里的判断标准是：**每个对外承诺的命令都有正向和错误用例**，低频运维分支留白可接受。
 
@@ -461,6 +477,8 @@ python run_tests.py                           # 用例 + 覆盖率
 - 8 线程 × 30 次 `INCR`，结果 240，无丢更新；
 - `WATCH` 冲突时 `EXEC` 返回 nil，redis-py 抛 `WatchError`；
 - 二进制值（0x00–0xFF）、二进制 key；
+- 消费组：`>` 只投递新消息并写 PEL，重复读自己的 PEL 使 `delivery_count` 递增，`NOACK` 不写 PEL，`XACK` 删 PEL，`XDEL`/`XTRIM` 同步清 PEL，组元数据跨重启保留；
+- 消费组错误文案：`BUSYGROUP`、`NOGROUP`、`XGROUP CREATE` 缺 key 提示、`$`/`+` 在 `XREADGROUP` 里的专用报错；
 - `python main.py serve` 子进程可被 redis-py 连接、读写、终止；
 - 端口重复绑定时启动失败（Windows 独占绑定）。
 
@@ -507,6 +525,11 @@ python run_tests.py                           # 用例 + 覆盖率
 | 认证 | ACL 多用户 | 单密码 |
 | `INFO` 指标 | 真实运行指标 | 部分占位 |
 | 协议 | RESP2/3 完整 | 已覆盖常用子集 |
+| 消费组 PEL 与 `XDEL`/`XTRIM` | 删除消息后 PEL 行保留（幽灵条目，读到空字段） | 同步删除 PEL 行，不会投出空字段条目 |
+| Stream 的 `last-generated-id` | 单独保存，消息删空后 `XADD` 仍不回退 | 由表内最大消息 id 推导；清空后新 id 从当前时间重新开始 |
+| 空 Stream 键 | `XDEL`/`XTRIM` 清空后键仍存在 | 有消费组时保留；没有组时沿用本项目「空容器删键」约定 |
+| `XPENDING` summary 消费者顺序 | 按内部哈希迭代，顺序不保证 | 按消费者名排序（便于展示/测试） |
+| `XREADGROUP ... BLOCK` | 真实阻塞直到有消息/超时 | 只校验参数，立即返回 nil |
 
 ---
 
@@ -527,7 +550,8 @@ COMMANDS = {..., b"EXAMPLE": cmd_example}
 ```
 
 3. 返回类型只能是 `bytes / int / float / list / dict / None / Simple`；错误抛 `ReplyError`。
-4. 在 `tests/test_redis_<family>.py` 补正向 + 错误用例，跑 `python -m unittest tests.test_redis_<family> -v`。
+4. 在 `tests/redis/test_<family>.py` 补正向 + 错误用例，跑 `python -m unittest tests.redis.test_<family> -v`。
+5. 新增存储表时：把表名加进 `engine.VALUE_TABLES`（`DEL` / `SET` 覆盖 / `FLUSHDB` / 空容器删键都按它清理），并在 `Engine._copy_value` 的表清单里补列，否则 `RENAME` 会丢数据。
 
 ### 11.2 新增一个中间件
 

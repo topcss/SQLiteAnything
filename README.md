@@ -274,7 +274,7 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 
 #### 当前待补的能力
 
-- Redis 补 Lua 与 Stream 消费组；
+- Redis 补 Lua 与 Stream 消费组第二批（`XCLAIM`/`XAUTOCLAIM`/`XINFO`/`BLOCK`；第一批 `XGROUP`/`XREADGROUP`/`XACK`/`XPENDING` summary 已可用）；
 - MongoDB 做查询下推与事务；
 - Elasticsearch 补更多 query 与聚合；
 - Neo4j 加查询计划器；

@@ -54,6 +54,38 @@ class RedisConsoleTests(DataConsoleCase):
         self.assertEqual(payload["data"]["dbs"], 16)
         self.assertTrue(payload["data"]["databases"])
 
+    def test_stream_groups_readonly_view(self):
+        """Stream 详情带消费组只读视图（组 / last-delivered / pending / 消费者）。"""
+        from server.redis.engine import Engine
+
+        path = os.path.join(self.server.tmp, "redis.db")
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            engine = Engine(conn, 0)
+            engine.xadd(b"ui:stream", [(b"f", b"v")], b"1-0")
+            engine.xgroup_create(b"ui:stream", b"g", b"0")
+            engine.xreadgroup([(b"ui:stream", b">")], b"g", b"c1")
+        finally:
+            conn.close()
+
+        status, payload = self.server.api(
+            "GET", "/api/redis/key", query={"db": 0, "key": "ui:stream"})
+        self.assertEqual(status, 200, payload)
+        data = payload["data"]
+        self.assertEqual(data["type"], "stream")
+        self.assertEqual(data["length"], 1)
+        self.assertEqual(len(data["groups"]), 1)
+        group = data["groups"][0]
+        self.assertEqual(group["group"], "g")
+        self.assertEqual(group["lastDeliveredId"], "1-0")
+        self.assertEqual(group["pending"], 1)
+        self.assertEqual([(item["consumer"], item["pending"])
+                          for item in group["consumers"]], [("c1", 1)])
+        self.assertGreater(group["consumers"][0]["activeTime"], 0)
+
+        self.server.api("DELETE", "/api/redis/key",
+                        query={"db": 0, "key": "ui:stream"})
+
 
 class MongoConsoleTests(DataConsoleCase):
     def test_document_lifecycle(self):

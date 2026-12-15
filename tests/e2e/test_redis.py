@@ -1,7 +1,7 @@
 """Redis 端到端用例：真子进程 + 真端口 + ``redis-py``。
 
-- :class:`RedisLifecycleE2E`：C01–C09，带 ``-v`` 启动，用服务端日志统计连接/断开；
-- :class:`RedisOperationsE2E`：M01–M09（元数据）、D01–D09（数据），不带 ``-v``。
+- :class:`RedisLifecycleE2E`：C01–C10，带 ``-v`` 启动，用服务端日志统计连接/断开；
+- :class:`RedisOperationsE2E`：M01–M09（元数据）、D01–D10（数据，含消费组），不带 ``-v``。
 
 口径见 ``docs/e2e-plan.md`` 第 5–7 节。连接计数以 ``-v`` 日志为权威口径，
 ``INFO connected_clients`` 只做「至少 N」和「回落到基线」的辅助校验。
@@ -102,7 +102,7 @@ class _RedisBase(SingleServeCase):
 
 @unittest.skipUnless(redis is not None, REDIS_MISSING)
 class RedisLifecycleE2E(_RedisBase):
-    """C01–C09：单个/批量连接与关闭、重连、裸连接、停止、重启持久化。"""
+    """C01–C10：单个/批量连接与关闭、重连、裸连接、停止、重启持久化（含消费组元数据）。"""
 
     VERBOSE = True
 
@@ -296,10 +296,46 @@ class RedisLifecycleE2E(_RedisBase):
         finally:
             self.close_client(client)
 
+    # -------------------------------------------------------- C10
+
+    def test_c10_group_metadata_persists_after_restart(self):
+        """重启后消费组、消费者与 PEL 仍在：同目录重启后 XPENDING 不丢。"""
+        self.serve.start("redis")
+        self.rebaseline()
+        key = self.prefix + ":c10"
+        client = self.client()
+        try:
+            for seq in range(1, 4):
+                client.execute_command("XADD", key, f"{seq}-0", "f", f"v{seq}")
+            client.xgroup_create(key, "g", "0")
+            got = client.xreadgroup("g", "c1", {key: ">"}, count=2)
+            self.assertEqual(len(got[0][1]), 2)
+            self.assertEqual(client.xpending(key, "g")["pending"], 2)
+        finally:
+            self.close_client(client)
+
+        self.serve.restart("redis")
+        self.rebaseline()
+
+        client = self.client()
+        try:
+            summary = client.xpending(key, "g")
+            self.assertEqual(summary["pending"], 2)
+            self.assertEqual(summary["consumers"],
+                             [{"name": b"c1", "pending": 2}])
+            # 组还在：新消息只投递给组的下一个消费者
+            client.execute_command("XADD", key, "4-0", "f", "v4")
+            got = client.xreadgroup("g", "c2", {key: ">"})
+            self.assertEqual([entry[0] for entry in got[0][1]], [b"3-0", b"4-0"])
+            self.assertEqual(client.xack(key, "g", "1-0", "2-0"), 2)
+            self.assertEqual(client.xpending(key, "g")["pending"], 2)
+        finally:
+            self.close_client(client)
+
 
 @unittest.skipUnless(redis is not None, REDIS_MISSING)
 class RedisOperationsE2E(_RedisBase):
-    """M01–M09 元数据、D01–D09 数据操作。"""
+    """M01–M09 元数据、D01–D10 数据操作（D10 为消费组流程）。"""
 
     # ============================================================ 元数据
 
@@ -674,6 +710,42 @@ class RedisOperationsE2E(_RedisBase):
             client.zadd(p + ":z", {"m": 9.5})
             self.assertEqual(client.zscore(p + ":z", "m"), 9.5)
             self.assertEqual(client.zcard(p + ":z"), 1)
+        finally:
+            self.close_client(client)
+    def test_d10_stream_group_flow(self):
+        """D10 消费组完整流程：建组 → > 投递 → PEL → 重复读 → ACK → NOACK。"""
+        client = self.client()
+        key = self.prefix + ":d10"
+        try:
+            ids = [client.execute_command("XADD", key, f"{i}-0", "f", f"v{i}")
+                   for i in range(1, 4)]
+            self.assertTrue(client.xgroup_create(key, "g", "0"))
+            got = client.xreadgroup("g", "c1", {key: ">"}, count=2)
+            self.assertEqual([entry[0] for entry in got[0][1]], ids[:2])
+
+            summary = client.xpending(key, "g")
+            self.assertEqual(summary["pending"], 2)
+            self.assertEqual(summary["min"], ids[0])
+            self.assertEqual(summary["max"], ids[1])
+            self.assertEqual(summary["consumers"],
+                             [{"name": b"c1", "pending": 2}])
+
+            # 重复读自己的 PEL：两条都回来，没有 ACK 就不算处理完
+            replay = client.xreadgroup("g", "c1", {key: "0"})
+            self.assertEqual([entry[0] for entry in replay[0][1]], ids[:2])
+
+            self.assertEqual(client.xack(key, "g", ids[0]), 1)
+            self.assertEqual(client.xpending(key, "g")["pending"], 1)
+
+            # NOACK：新消息投递但不进 PEL
+            self.assertEqual(client.execute_command("XADD", key, "4-0", "f", "v4"), b"4-0")
+            noack = client.xreadgroup("g", "c2", {key: ">"}, noack=True)
+            self.assertEqual([entry[0] for entry in noack[0][1]], [b"3-0", b"4-0"])
+            self.assertEqual(client.xpending(key, "g")["pending"], 1)
+
+            self.assertEqual(client.xgroup_createconsumer(key, "g", "c3"), 1)
+            self.assertEqual(client.xgroup_destroy(key, "g"), 1)
+            self.assertEqual(client.xgroup_destroy(key, "g"), 0)
         finally:
             self.close_client(client)
 

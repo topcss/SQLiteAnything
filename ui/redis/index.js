@@ -211,7 +211,14 @@ function renderDetail(data) {
     return `<div class="table-wrap"><table class="table"><thead><tr><th>#</th><th>member</th><th>score</th></tr></thead><tbody>${rows}</tbody></table></div>${ttlField}`;
   }
   if (data.type === "stream") {
-    return `<div class="muted">Stream 共 ${data.length} 条，控制台只读展示；写入请用 XADD。</div>${ttlField}`;
+    const groups = data.groups || [];
+    const rows = groups.map((group) => `<tr><td class="mono">${esc(group.group)}</td><td class="mono">${esc(group.lastDeliveredId)}</td><td>${group.pending}</td><td>${group.consumers.length
+      ? group.consumers.map((item) => `${esc(item.consumer)}（${item.pending}）`).join("、")
+      : "—"}</td></tr>`).join("");
+    const groupTable = groups.length
+      ? `<div class="table-wrap"><table class="table"><thead><tr><th>消费组</th><th>last-delivered</th><th>Pending</th><th>消费者（pending）</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : `<div class="muted">暂无消费组（XGROUP CREATE 创建）。</div>`;
+    return `<div class="muted">Stream 共 ${data.length} 条；消费组只读展示。</div>${groupTable}${ttlField}`;
   }
   return `<div class="muted">类型 ${esc(data.type)} 暂不支持编辑</div>${ttlField}`;
 }

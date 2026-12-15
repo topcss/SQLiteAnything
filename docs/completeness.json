@@ -1,14 +1,14 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-15",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
       "name": "redis",
       "label": "Redis",
       "status": "full",
-      "summary": "136 条命令、RESP2/RESP3、事务与发布订阅；单机单写者。",
-      "tests": 106,
-      "parity": 34,
+      "summary": "140 条命令、RESP2/RESP3、事务、发布订阅与 Stream 消费组第一批；单机单写者。",
+      "tests": 118,
+      "parity": 37,
       "capabilities": [
         {
           "name": "连接/服务/键空间",
@@ -33,7 +33,7 @@
         {
           "name": "Stream",
           "status": "partial",
-          "note": "基础命令；无消费组"
+          "note": "XADD/XRANGE/XLEN/XREAD/XDEL/XTRIM + 消费组第一批（XGROUP/XREADGROUP/XACK/XPENDING summary）；无 XCLAIM/XAUTOCLAIM/XINFO/BLOCK"
         },
         {
           "name": "Lua / 集群 / ACL",
@@ -43,7 +43,7 @@
       ],
       "gaps": [
         "Lua 脚本",
-        "Stream 消费组",
+        "Stream 消费组第二批（XPENDING extended / XCLAIM / XAUTOCLAIM / XINFO / BLOCK）",
         "集群/哨兵/主从",
         "用户级 ACL"
       ]

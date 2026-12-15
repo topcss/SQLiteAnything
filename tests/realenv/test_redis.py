@@ -1163,6 +1163,122 @@ class RedisResp3Parity(RedisParity):
                              [[b"m", 2.0]])
         finally:
             self.close_client(client)
+# ================================================================ 消费组
+
+
+@unittest.skipUnless(redis is not None, REDIS_MISSING)
+class RedisStreamGroupParity(RedisParity):
+    """G 组：消费组第一批（XGROUP / XREADGROUP / XACK / XPENDING summary）。
+
+    只断言两边都能观察到的行为；PEL 随 XDEL 清理、空流键是否保留、消费者
+    排序这几条属于已知差异（见 ``docs/realenv/redis.md``），不在这里断言。
+    """
+
+    def test_g01_group_lifecycle(self):
+        """建组/重复建组/消费者/改位点/销毁：错误文案也对齐。"""
+        client = self.client()
+        key = self.prefix + ":g01"
+        missing = ("The XGROUP subcommand requires the key to exist. Note that for "
+                   "CREATE you may want to use the MKSTREAM option to create an "
+                   "empty stream automatically.")
+        try:
+            with self.assertRaises(redis.ResponseError) as ctx:
+                client.xgroup_create(key, "g", "0")
+            self.assertEqual(missing, str(ctx.exception))
+
+            self.assertTrue(client.xgroup_create(key, "g", "0", mkstream=True))
+            self.assertEqual(_decode(client.type(key)), "stream")
+            # 先放一条消息再销组：空流键是否保留是已知差异，不在这里断言
+            self.assertEqual(client.execute_command("XADD", key, "1-0", "f", "v"),
+                             b"1-0")
+            with self.assertRaises(redis.ResponseError) as ctx:
+                client.xgroup_create(key, "g", "0")
+            self.assertEqual("BUSYGROUP Consumer Group name already exists",
+                             str(ctx.exception))
+
+            self.assertEqual(client.xgroup_createconsumer(key, "g", "c1"), 1)
+            self.assertEqual(client.xgroup_createconsumer(key, "g", "c1"), 0)
+            self.assertTrue(client.xgroup_setid(key, "g", "$"))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                client.xgroup_setid(key, "nog", "$")
+            self.assertEqual(f"NOGROUP No such consumer group 'nog' for key name '{key}'",
+                             str(ctx.exception))
+            self.assertEqual(client.xgroup_destroy(key, "g"), 1)
+            self.assertEqual(client.xgroup_destroy(key, "g"), 0)
+        finally:
+            self.close_client(client)
+
+    def test_g02_readgroup_pending_ack_noack(self):
+        """> 投递、PEL、重复读自己的 PEL、XACK、NOACK 不进 PEL。"""
+        client = self.client()
+        key = self.prefix + ":g02"
+        ids = [client.execute_command("XADD", key, f"{i}-0", "f", f"v{i}")
+               for i in range(1, 4)]
+        try:
+            client.xgroup_create(key, "g", "0")
+            got = client.xreadgroup("g", "c1", {key: ">"}, count=2)
+            self.assertEqual([entry[0] for entry in got[0][1]], ids[:2])
+            self.assertEqual(
+                client.xpending(key, "g"),
+                {"pending": 2, "min": ids[0], "max": ids[1],
+                 "consumers": [{"name": b"c1", "pending": 2}]})
+
+            replay = client.xreadgroup("g", "c1", {key: "0"})
+            self.assertEqual([entry[0] for entry in replay[0][1]], ids[:2])
+            got = client.xreadgroup("g", "c1", {key: ">"})
+            self.assertEqual([entry[0] for entry in got[0][1]], ids[2:])
+            self.assertEqual(client.xreadgroup("g", "c1", {key: ">"}), [])
+
+            self.assertEqual(client.xack(key, "g", ids[0], ids[1]), 2)
+            self.assertEqual(client.xack(key, "g", "9-9"), 0)
+            self.assertEqual(
+                client.xpending(key, "g"),
+                {"pending": 1, "min": ids[2], "max": ids[2],
+                 "consumers": [{"name": b"c1", "pending": 1}]})
+
+            self.assertEqual(client.execute_command("XADD", key, "4-0", "f", "v4"),
+                             b"4-0")
+            noack = client.xreadgroup("g", "c2", {key: ">"}, noack=True)
+            self.assertEqual([entry[0] for entry in noack[0][1]], [b"4-0"])
+            self.assertEqual(client.xpending(key, "g")["pending"], 1)
+            self.assertEqual(client.xack(key, "nogroup", "4-0"), 0)
+        finally:
+            self.close_client(client)
+
+    def test_g03_group_error_texts(self):
+        """NOGROUP / $ + / 非法 id / 类型错误：文案逐字对齐。"""
+        client = self.client()
+        key = self.prefix + ":g03"
+        try:
+            client.execute_command("XADD", key, "1-0", "f", "v")
+            client.xgroup_create(key, "g", "0")
+            cases = [
+                (("XREADGROUP", "GROUP", "nog", "c", "STREAMS", key, ">"),
+                 f"NOGROUP No such key '{key}' or consumer group 'nog' "
+                 "in XREADGROUP with GROUP option"),
+                (("XPENDING", key, "nog"),
+                 f"NOGROUP No such key '{key}' or consumer group 'nog'"),
+            ]
+            for argv, expected in cases:
+                with self.assertRaises(redis.ResponseError) as ctx:
+                    client.execute_command(*argv)
+                self.assertEqual(expected, str(ctx.exception), f"{argv} 文案不一致")
+
+            with self.assertRaises(redis.ResponseError) as ctx:
+                client.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS", key, "+")
+            self.assertIn("The + ID is meaningless", str(ctx.exception))
+            with self.assertRaises(redis.ResponseError) as ctx:
+                client.execute_command("XREADGROUP", "GROUP", "g", "c", "STREAMS",
+                                      key, "bad-id")
+            self.assertEqual("Invalid stream ID specified as stream command argument",
+                             str(ctx.exception))
+
+            client.set(self.prefix + ":g03:str", "v")
+            with self.assertRaises(redis.ResponseError) as ctx:
+                client.execute_command("XPENDING", self.prefix + ":g03:str", "g")
+            self.assertEqual(ERR_WRONGTYPE, str(ctx.exception))
+        finally:
+            self.close_client(client)
 
 
 if __name__ == "__main__":

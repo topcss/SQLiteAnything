@@ -2,11 +2,11 @@
 
 - 真实端点：`127.0.0.1:16379`（Redis 7.4.12，无密码；`realenv/docker-compose.yml`）
 - 模拟层：`python main.py serve --redis <port>`（RESP2 默认 / RESP3 `HELLO 3`）
-- 对比用例：[tests/realenv/test_redis.py](../../tests/realenv/test_redis.py)，34 条，
+- 对比用例：[tests/realenv/test_redis.py](../../tests/realenv/test_redis.py)，37 条，
   `KINDS=["redis"]`，同一份用例 `SQLITEANY_E2E_TARGET=real|sim` 两个目标全绿
 - 客户端：redis-py 8.2.0（RESP2 + RESP3）+ 裸 socket 手写 RESP
 
-## 1. 用例分布（34）
+## 1. 用例分布（37）
 
 | 组 | 条数 | 内容 |
 |---|---|---|
@@ -15,6 +15,7 @@
 | D（数据） | 9 | D01–D09：全类型读写、批量、点查、过滤排序分页、聚合、批量删除、删除后检索、1MB/二进制/中文边界、覆盖写 |
 | 重点语义 | 8 | 错误类别、TTL/PTTL 边界、EXPIRE 条件、SCAN 游标与 COUNT、ZSET 同分排序、SET 选项、PUBSUB、事务 |
 | RESP3 | 4 | `HELLO 3` map、HGETALL map、ZSCORE double、ZRANGE WITHSCORES 二元组、客户端名/库号回显、RESP3 订阅模式 |
+| G（消费组） | 3 | G01 建组/重复建组/消费者/改位点/销毁与错误文案；G02 `>` 投递、PEL、重复读、`XACK`、`NOACK`；G03 NOGROUP / `$`/`+` / 非法 id / WRONGTYPE 文案 |
 
 断言只写协议/客户端可观察行为：不比较游标具体数值、`INFO` 绝对连接数、`COMMAND COUNT`、
 `redis_version`、`XADD` 时间戳等环境相关字段；每条用例唯一前缀（`parity-<uuid>`）并在
@@ -34,6 +35,9 @@
 | 8 | `ZPOPMIN/ZPOPMAX` 不带 count | 两种协议都是扁平 `[member, score]`；带 count 才是 RESP3 二元组数组 | RESP3 一律二元组数组 | 已修：按是否带 count 分形状 |
 | 9 | RESP3 订阅模式 | 允许任意命令；`PING` 返回 `+PONG`/消息本身（不是 push） | 订阅期间只允许订阅族/PING/QUIT/RESET；`PING` 回 push `["pong", ...]` | 已修：限制仅对 RESP2 生效；`cmd_ping` 按协议分流 |
 | 10 | `CLIENT INFO` | 含 `name=`、`db=`、`resp=`、`sub=`、`psub=` 等 | 只有 id/addr/name/db | 已补 `sub`/`psub`/`resp` 字段 |
+| 11 | `XREADGROUP` 缺 key / 缺组 | `NOGROUP No such key 'k' or consumer group 'g' in XREADGROUP with GROUP option` | 命令不存在（unknown command） | 已修：消费组第一批，文案逐字对齐 |
+| 12 | `XPENDING` 缺 key / 缺组 | `NOGROUP No such key 'k' or consumer group 'g'`（summary 同文案） | 命令不存在 | 已修：summary 形式与真实一致 |
+| 13 | `XGROUP CREATE` 缺 key | `ERR The XGROUP subcommand requires the key to exist. ... MKSTREAM ...` | 命令不存在 | 已修：MKSTREAM 才建空流，否则同文案报错 |
 
 已核对**本来就一致**、无需修改的重点：`WRONGTYPE` / `wrong number of arguments` /
 `increment or decrement would overflow` / `value is not an integer or out of range` 文案；
@@ -61,16 +65,16 @@ ZSCORE/ZINCRBY double、ZRANGE WITHSCORES 二元组、XREAD map、空值 `_`。
 | `server/redis/commands/zset.py` | `cmd_zscan`、`_pop` | 同上；ZPOP 形状按 count 区分 |
 | `tests/redis/test_hash.py` | `test_wrong_type_and_arity_errors` | 按真实行为：缺失 key 时 HSCAN 不解析选项 |
 | `tests/redis/test_zset.py` | `test_protocol3` | `ZPOPMIN` 无 count 的真实 RESP3 扁平形状 |
-| `tests/realenv/test_redis.py` | 新增 | 34 条双目标对比用例 |
+| `tests/realenv/test_redis.py` | 新增 | 37 条双目标对比用例 |
 | `docs/realenv/redis.md` | 新增 | 本报告 |
 
 ## 4. 回归结果
 
 ```powershell
-$env:SQLITEANY_E2E_TARGET='real'; python -m unittest tests.realenv.test_redis -v   # 34 OK
-$env:SQLITEANY_E2E_TARGET='sim';  python -m unittest tests.realenv.test_redis -v   # 34 OK
-python -m unittest tests.e2e.test_redis                                            # 27 OK
-python -m unittest discover -s tests/redis -t .                                    # 106 OK
+$env:SQLITEANY_E2E_TARGET='real'; python -m unittest tests.realenv.test_redis -v   # 37 OK
+$env:SQLITEANY_E2E_TARGET='sim';  python -m unittest tests.realenv.test_redis -v   # 37 OK
+python -m unittest tests.e2e.test_redis                                            # 29 OK
+python -m unittest discover -s tests/redis -t .                                    # 118 OK
 ```
 
 ## 5. 遗留与 documented gap
@@ -80,9 +84,13 @@ python -m unittest discover -s tests/redis -t .                                 
 | `INCRBYFLOAT` 溢出边界 | 真实用 long double（`1e308 + 1e308` 得 `2e+308`），模拟层用 double，报 `increment would produce NaN or Infinity` | 极端量级才触发；如需完全一致可换 `Decimal` |
 | 事务入队校验 | 真实在入队阶段就拒绝未知命令/参数个数错误并让 `EXEC` 返回 `EXECABORT`；模拟层延迟到 `EXEC` 才返回错误元素 | 需维护命令 arity 表，成本高于收益；保持 `docs/redis.md` §4.9 的说明 |
 | `CONFIG GET` | 真实按请求参数返回（未知参数返回空）；模拟层固定返回 `maxmemory`/`maxmemory-policy` 两项 | 客户端通常只探测 maxmemory，影响小 |
-| `COMMAND COUNT` / `COMMAND INFO` | 命令集规模不同（真实 250 vs 模拟 136），返回结构为极简实现 | 客户端能力探测够用 |
+| `COMMAND COUNT` / `COMMAND INFO` | 命令集规模不同（真实 250 vs 模拟 140），返回结构为极简实现 | 客户端能力探测够用 |
 | `HELLO`/`INFO` 的 `redis_version` | 有意声明 `7.2.4-sqlite` | 保留；对比用例不断言版本 |
 | `INFO` 指标 | 连接数/内存/CPU 等为占位值 | 对比用例只断言协议语义，不查固定字段 |
 | `SCAN` 游标算法 | 模拟层用偏移量而非 reverse binary iteration；扫描期间增删可能漏/重 | 无增删时可扫全；弱保证与真实一致（真实也不保证快照） |
-| `docs/redis.md` §3.1 `ZPOPMIN` 行 | 现描述为「RESP3 二元组」，实际仅在带 count 时成立；本次约束不允许改 `docs/redis.md` | 建议后续把该行改为「带 count 时二元组，不带 count 扁平」 |
-| 其它既有降级（Lua、Stream 消费组、BLPOP 精度、`XREAD BLOCK`、集群等） | 见 `docs/redis.md` §5 | 本次未触及 |
+| 消费组 PEL 与 `XDEL`/`XTRIM` | 真实删除消息后 PEL 行保留（幽灵条目，读到空字段）；模拟层同步删 PEL | 本项目有意选择「不留幽灵条目」；已在 `docs/redis.md` §10 登记 |
+| 空 Stream 键 | 真实 `XDEL`/`XTRIM` 清空后键仍存在；模拟层有消费组时保留，无组时按「空容器删键」约定删除 | 差异只在清空到 0 条且销毁最后一个组后可见；对比用例不断言 `EXISTS` |
+| `XPENDING` summary 消费者顺序 | 真实按内部哈希迭代，顺序不保证；模拟层按消费者名排序 | 单消费者用例可逐字对比；多消费者只断言计数 |
+| `XREADGROUP ... BLOCK` | 真实阻塞；模拟层与 `XREAD BLOCK` 一致，只校验参数立即返回 nil | 消费组第二批处理（需事件驱动/轮询）；见 `docs/redis.md` §5 |
+| `XGROUP CREATE/SETID ... ENTRIESREAD n` | 模拟层未实现，报 `unknown subcommand or wrong number of arguments` | 只为 lag 统计服务，暂不需要 |
+| 其它既有降级（Lua、BLPOP 精度、集群等） | 见 `docs/redis.md` §5 | 本次未触及 |

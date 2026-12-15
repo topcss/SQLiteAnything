@@ -93,7 +93,7 @@ unittest 进程
 
 | 中间件 | 连接与关闭 | 元数据 | 数据 | 建议文件 |
 |---|---|---|---|---|
-| Redis | C01–C09 | M01–M09 | D01–D09 | `tests/e2e/test_redis.py` |
+| Redis | C01–C10 | M01–M09 | D01–D10 | `tests/e2e/test_redis.py` |
 | MongoDB | C01–C09 | M01–M10 | D01–D11 | `tests/e2e/test_mongo.py` |
 | Elasticsearch | C01–C09 | M01–M09 | D01–D10 | `tests/e2e/test_es.py` |
 | Neo4j | C01–C09 | M01–M09 | D01–D10 | `tests/e2e/test_neo4j.py` |
@@ -301,7 +301,7 @@ unittest 进程
 
 ### 7.3 各中间件专项
 
-**Redis（D01–D09）**
+**Redis（D01–D10）**
 
 - D01：`SET` 中文/二进制/空串；`INCR` 整数；`ZADD` 浮点；`HSET`、`RPUSH`、`SADD`、`XADD` 各写一组；
 - D02：`MSET` 批量键、pipeline 批量命令、`RPUSH` 多值、`XADD` 多条；
@@ -311,7 +311,8 @@ unittest 进程
 - D06：`DEL` 多键、`UNLINK`、`HDEL` 多字段、`ZREM`、`XDEL`；
 - D07：`EXISTS` 为 0，各类型长度归零；
 - D08：1 MB value、`b"\x00\xff"` 二进制、空串、中文；
-- D09：同键 `SET` 覆盖、`HSET` 覆盖、`ZADD` 更新 score。
+- D09：同键 `SET` 覆盖、`HSET` 覆盖、`ZADD` 更新 score；
+- D10：消费组全流程——`XGROUP CREATE` → `XREADGROUP >` → `XPENDING` → 重复读自己的 PEL → `XACK` → `NOACK` → `XGROUP DESTROY`；C10 断言组/消费者/PEL 跨重启保留。
 
 **MongoDB（D01–D11）**
 
