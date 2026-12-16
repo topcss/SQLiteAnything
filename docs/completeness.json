@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-16",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -46,6 +46,64 @@
         "Stream 消费组",
         "集群/哨兵/主从",
         "用户级 ACL"
+      ]
+    },
+    {
+      "name": "memcached",
+      "label": "Memcached",
+      "status": "full",
+      "summary": "Memcached 1.6 文本协议、16 条命令、CAS/过期/incr/decr；单文件 SQLite WAL。",
+      "tests": 49,
+      "parity": 20,
+      "capabilities": [
+        {
+          "name": "存储/读取命令",
+          "status": "full",
+          "note": "set/add/replace/append/prepend/cas/get/gets"
+        },
+        {
+          "name": "删除/计数/过期",
+          "status": "full",
+          "note": "delete/incr/decr/touch/flush_all；30 天分界与惰性过期"
+        },
+        {
+          "name": "CAS 与唯一值",
+          "status": "full",
+          "note": "gets 返回 CAS，唯一值持久化递增"
+        },
+        {
+          "name": "服务与统计",
+          "status": "partial",
+          "note": "version/stats/quit；stats 仅基础计数，无 items/slabs 细节"
+        },
+        {
+          "name": "持久化",
+          "status": "full",
+          "note": "memcached.db WAL，重启后数据/CAS 保留"
+        },
+        {
+          "name": "Web 控制台",
+          "status": "full",
+          "note": "只读概览与 KV 列表（写入走协议端口）"
+        },
+        {
+          "name": "二进制协议 / UDP / SASL",
+          "status": "none",
+          "note": "0x80 直接断开；无 UDP；无 SASL/TLS"
+        },
+        {
+          "name": "stats items/slabs、内存淘汰",
+          "status": "none",
+          "note": "stats 子命令返回 ERROR；无 LRU/内存上限"
+        }
+      ],
+      "gaps": [
+        "二进制协议",
+        "UDP",
+        "SASL/TLS",
+        "stats items/slabs 细节",
+        "内存上限与 LRU 淘汰",
+        "集群/复制"
       ]
     },
     {
@@ -533,7 +591,7 @@
       "name": "ui",
       "label": "Web 控制台",
       "status": "full",
-      "summary": "ui/ 单页应用：离线 Lucide 图标、10 个中间件控制台、概览、性能监控、设置页、能力覆盖页。",
+      "summary": "ui/ 单页应用：离线 Lucide 图标、13 个中间件控制台、概览、性能监控、设置页、能力覆盖页。",
       "tests": 52,
       "parity": 0,
       "capabilities": [
@@ -561,6 +619,11 @@
           "name": "Redis",
           "status": "full",
           "note": "逻辑库/键空间/类型化值/TTL"
+        },
+        {
+          "name": "Memcached",
+          "status": "full",
+          "note": "只读概览与 KV 列表；写入走协议端口"
         },
         {
           "name": "MongoDB",

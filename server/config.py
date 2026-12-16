@@ -65,18 +65,20 @@ SECTIONS = {
     "mqtt": ("auth",),
     "nacos": ("heartbeat_interval", "heartbeat_timeout",
               "ip_delete_timeout", "listener_min_timeout"),
+    "memcached": ("max_value_bytes",),
     "ui": (),
 }
 
 #: 项目内可启动的中间件（UI 控制台是进程级，不属于项目）
 PROJECT_SERVICES = ("redis", "mongo", "es", "neo4j", "pgwire", "mysql57",
-                    "mysql80", "vector", "s3", "kafka", "mqtt", "nacos")
+                    "mysql80", "vector", "s3", "kafka", "mqtt", "nacos",
+                    "memcached")
 
 #: 节里没写 ``port`` 时的默认端口
 DEFAULT_PORTS = {"redis": 6379, "mongo": 27017, "es": 9200, "neo4j": 7687,
                  "pgwire": 5432, "mysql57": 3307, "mysql80": 3306,
                  "vector": 6333, "s3": 9000, "kafka": 9092, "mqtt": 1883,
-                 "nacos": 8848, "ui": 8080}
+                 "nacos": 8848, "memcached": 11211, "ui": 8080}
 
 
 def browser_url(bind: str, port: int) -> str:
@@ -113,12 +115,14 @@ SERVICE_DEFAULTS = {
     "mqtt": {"auth": None},
     "nacos": {"heartbeat_interval": 5000, "heartbeat_timeout": 15000,
               "ip_delete_timeout": 30000, "listener_min_timeout": 10},
+    "memcached": {"max_value_bytes": 1048576},
 }
 
 #: 需要按布尔/整数/浮点解析的键
 _BOOL_KEYS = {"anonymous", "auto_create_topics"}
 _INT_KEYS = {"dbs", "default_partitions", "retention_ms",
-             "heartbeat_interval", "heartbeat_timeout", "ip_delete_timeout"}
+             "heartbeat_interval", "heartbeat_timeout", "ip_delete_timeout",
+             "max_value_bytes"}
 _FLOAT_KEYS = {"listener_min_timeout"}
 
 _HEADER = (

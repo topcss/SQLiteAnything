@@ -17,6 +17,7 @@ const PAGES = [
 
 const SERVICE_ICONS = {
   redis: "database",
+  memcached: "zap",
   mongo: "leaf",
   es: "search",
   neo4j: "git-branch",

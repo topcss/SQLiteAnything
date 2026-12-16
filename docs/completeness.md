@@ -14,6 +14,7 @@
 | 中间件 | 状态 | 进程内用例 | 真实环境对比 | 一句话边界 |
 |---|---|---:|---:|---|
 | Redis | full | 106 | 34 | 136 命令；无 Lua/消费组/集群/ACL |
+| Memcached | full | 49 | 20 | 16 条文本协议命令（1.6 语义）；无二进制/UDP/SASL、无 `stats items/slabs`、无内存淘汰 |
 | MongoDB | full | 464 | 33 | 38 命令；无多文档事务/Change Streams |
 | Elasticsearch | full | 402 | 26 | 52 路由；单节点，无 scroll/PIT/nested/geo |
 | Neo4j | full | 768 | 36 | Bolt 5.0 + Cypher 子集；无多库/集群/LOAD CSV |
@@ -25,7 +26,7 @@
 | S3 / MinIO | full | 477 | 38 | 25 操作；无多版本/真实 ACL/生命周期 |
 | Kafka | full | 173 | 24 | 21 API；单 broker，无事务/多副本/SASL |
 | Nacos | partial | 56 | 20 | 注册+配置 v1 HTTP；**无 gRPC/集群/鉴权** |
-| Web 控制台 | full | 52 | — | 10 个中间件控制台 + 概览/性能监控/设置/能力覆盖；ES/Mongo 分页、Neo4j 图谱、示例数据、能力 tab |
+| Web 控制台 | full | 52 | — | 13 个中间件控制台 + 概览/性能监控/设置/能力覆盖；ES/Mongo 分页、Neo4j 图谱、示例数据、能力 tab |
 
 ## 最近一次验证
 

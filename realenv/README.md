@@ -1,6 +1,6 @@
 # realenv：真实中间件环境
 
-用 Docker Compose 起 Redis / MongoDB / Elasticsearch / Neo4j / MinIO / Kafka / Nacos /
+用 Docker Compose 起 Redis / Memcached / MongoDB / Elasticsearch / Neo4j / MinIO / Kafka / Nacos /
 PostgreSQL / Qdrant / Mosquitto / MySQL 5.7 / MySQL 8.0，
 与 SQLiteAnything 模拟层**端口错开**、同机并存。
 
@@ -20,7 +20,7 @@ python realenv\check_clean.py # 检查对比测试是否残留数据
 顺序固定为**先下载、再加载、最后启动**：用 1ms 组件把镜像下成 tar → `docker load` 导入本地
 → `start.ps1` 起容器。跳过前两步的话 `up -d` 会去 Docker Hub 拉镜像，国内网络容易失败。
 
-共 12 个镜像，全部有对应的自动下载命令：Redis / MongoDB / Elasticsearch / Neo4j / MinIO /
+共 13 个镜像，全部有对应的自动下载命令：Redis / Memcached / MongoDB / Elasticsearch / Neo4j / MinIO /
 Kafka / Nacos / PostgreSQL / Qdrant / MQTT，外加 MySQL 5.7（`13306`）与 8.0（`13307`）。
 脚本路径因机器而异，只改 `$script` 即可。
 
@@ -43,7 +43,8 @@ $images = @(
   "qdrant/qdrant:v1.20.3",
   "library/eclipse-mosquitto:2.0.23",
   "library/mysql:5.7.44",
-  "library/mysql:8.0.43"
+  "library/mysql:8.0.43",
+  "library/memcached:1.6-alpine"
 )
 
 foreach ($img in $images) {
@@ -66,4 +67,4 @@ Get-ChildItem "D:\Data\images" -Recurse -Filter *.tar | ForEach-Object { docker 
 docker images
 ```
 
-`docker images` 里能看到上面 12 个 `仓库:tag` 后，再执行 `.\realenv\start.ps1`。
+`docker images` 里能看到上面 13 个 `仓库:tag` 后，再执行 `.\realenv\start.ps1`。

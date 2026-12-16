@@ -279,6 +279,15 @@ def _probe_vector(port: int) -> None:
         raise OSError(f"Qdrant 探活失败，HTTP {status}: {body[:200]!r}")
 
 
+def _probe_memcached(port: int) -> None:
+    """Memcached 探活：发文本 ``version``，收到 ``VERSION`` 即就绪。"""
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+        sock.sendall(b"version\r\n")
+        reply = _recv_until(sock, b"\r\n")
+    if not reply.startswith(b"VERSION "):
+        raise OSError(f"Memcached 探活失败，收到 {reply!r}")
+
+
 def _probe_mqtt(port: int) -> None:
     """MQTT 探活：发 CONNECT，收到 CONNACK（``0x20``）即就绪。"""
     client_id = b"parity-probe"
@@ -306,6 +315,7 @@ _PROBES = {
     "mysql80": _probe_mysql,
     "vector": _probe_vector,
     "mqtt": _probe_mqtt,
+    "memcached": _probe_memcached,
 }
 
 

@@ -5,6 +5,7 @@ import { esc, formatBytes, formatNumber, statusBadge } from "../assets/ui.js";
 
 const ICONS = {
   redis: "database",
+  memcached: "zap",
   mongo: "leaf",
   es: "search",
   neo4j: "git-branch",

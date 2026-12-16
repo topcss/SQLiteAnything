@@ -6,7 +6,7 @@
 ## 真实环境
 
 ```bash
-docker compose -f realenv/docker-compose.yml up -d   # 12 个容器
+docker compose -f realenv/docker-compose.yml up -d   # 13 个容器
 python realenv/health.py                              # 官方客户端逐个探活
 docker compose -f realenv/docker-compose.yml ps
 ```
@@ -27,6 +27,7 @@ docker compose -f realenv/docker-compose.yml ps
 | MQTT | 11883 | 1883 | 无 |
 | MySQL 5.7 | 13306 | 3307（`mysql57` 服务） | root / root |
 | MySQL 8.0 | 13307 | 3306（`mysql80` 服务） | root / root |
+| Memcached | 11212 | 11211 | 无 |
 
 ## 对比套件
 
@@ -69,5 +70,6 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 | PostgreSQL | [pgwire.md](pgwire.md) | `tests/realenv/test_pgwire.py`（32） |
 | Qdrant | [vector.md](vector.md) | `tests/realenv/test_vector.py`（25） |
 | MQTT | [mqtt.md](mqtt.md) | `tests/realenv/test_mqtt.py`（23） |
+| Memcached | [memcached.md](memcached.md) | `tests/realenv/test_memcached.py`（20） |
 
 方法说明见 [method.md](method.md)，总结与已知边界见 [SUMMARY.md](SUMMARY.md)。

@@ -26,6 +26,7 @@ from ..supervisor import CONSOLE_NAMES, DATA_FILES, SERVICE_SPECS
 from . import es as es_api
 from . import kafka as kafka_api
 from . import mongo as mongo_api
+from . import memcached as memcached_api
 from . import mqtt as mqtt_api
 from . import mysql as mysql_api
 from . import metrics as metrics_api
@@ -55,6 +56,7 @@ _SERVICE_ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/neo4j", "neo4j"),
     ("/api/kafka", "kafka"),
     ("/api/mqtt", "mqtt"),
+    ("/api/memcached", "memcached"),
     ("/api/pgwire", "pgwire"),
     ("/api/mysql57", "mysql57"),
     ("/api/mysql80", "mysql80"),
@@ -144,6 +146,8 @@ def dispatch(middleware, request: Request) -> HttpResponse:
             return kafka_api.handle(middleware, request)
         if path.startswith("/api/mqtt"):
             return mqtt_api.handle(middleware, request)
+        if path.startswith("/api/memcached"):
+            return memcached_api.handle(middleware, request)
         if path.startswith("/api/pgwire"):
             return pgwire_api.handle(middleware, request)
         if path.startswith(("/api/mysql57", "/api/mysql80")):

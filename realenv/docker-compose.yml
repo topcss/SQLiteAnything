@@ -13,6 +13,7 @@
 #   mqtt       11883 -> 1883
 #   mysql57    13306 -> 3306
 #   mysql80    13307 -> 3306
+#   memcached  11212 -> 11211
 #
 # 用法：
 #   docker compose -f realenv/docker-compose.yml up -d
@@ -217,3 +218,14 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+
+  memcached:
+    image: memcached:1.6-alpine
+    container_name: sqliteany-real-memcached
+    ports:
+      - "11212:11211"
+    healthcheck:
+      test: ['CMD-SHELL', 'printf "version\r\n" | nc 127.0.0.1 11211 | grep -q VERSION']
+      interval: 3s
+      timeout: 2s
+      retries: 20

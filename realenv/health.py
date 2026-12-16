@@ -180,6 +180,19 @@ def _check_mysql(port: int) -> str:
         conn.close()
 
 
+def check_memcached() -> str:
+    import socket
+
+    with socket.create_connection((endpoints.HOST, endpoints.MEMCACHED_PORT),
+                                  timeout=8) as sock:
+        sock.sendall(b"version\r\n")
+        reply = sock.recv(256)
+    if not reply.startswith(b"VERSION "):
+        raise RuntimeError(f"unexpected reply {reply!r}")
+    version = reply.split()[1].decode("ascii", "replace")
+    return f"memcached {version}"
+
+
 def check_mysql57() -> str:
     return _check_mysql(endpoints.MYSQL57_PORT)
 
@@ -201,6 +214,7 @@ CHECKS = {
     "mqtt": check_mqtt,
     "mysql57": check_mysql57,
     "mysql80": check_mysql80,
+    "memcached": check_memcached,
 }
 
 

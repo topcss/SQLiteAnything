@@ -46,6 +46,7 @@ DATA_FILES = {
     "kafka": "kafka.db",
     "mqtt": "mqtt.db",
     "nacos": "nacos.db",
+    "memcached": "memcached.db",
 }
 
 #: 已提供 Web 控制台的中间件
@@ -77,6 +78,8 @@ SERVICE_SPECS: tuple[dict, ...] = (
      "summary": "MQTT 3.1.1 broker：会话、订阅、retained 消息"},
     {"name": "nacos", "label": "Nacos", "kind": "注册配置中心",
      "summary": "注册中心 + 配置中心：服务、实例、配置、长轮询"},
+    {"name": "memcached", "label": "Memcached", "kind": "缓存",
+     "summary": "文本协议 1.6：set/get/CAS/incr/过期，单文件 SQLite"},
 )
 
 SPEC_BY_NAME = {spec["name"]: spec for spec in SERVICE_SPECS}

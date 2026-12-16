@@ -98,6 +98,7 @@ JSONC 支持 `//`、`/* */` 注释与尾逗号。**设置页保存时会规范�
 | `kafka` | `auto_create_topics`、`default_partitions`、`retention_ms` | `true` / `1` / `604800000` |
 | `mqtt` | `auth`（`user:pass`） | 允许匿名 |
 | `nacos` | `heartbeat_interval`、`heartbeat_timeout`、`ip_delete_timeout`、`listener_min_timeout` | `5000` / `15000` / `30000` / `10` |
+| `memcached` | `max_value_bytes` | `1048576`（1 MiB） |
 
 没有写进 `services` 的服务视为「未配置」：不会自启动，也不参与「全部启动」；
 但在设置页里仍可看到，并可手动启动（启动时会写回配置）。

@@ -14,6 +14,7 @@ import * as vectorPage from "../vector/index.js";
 import * as s3Page from "../s3/index.js";
 import * as kafkaPage from "../kafka/index.js";
 import * as mqttPage from "../mqtt/index.js";
+import * as memcachedPage from "../memcached/index.js";
 import * as nacosPage from "../nacos/index.js";
 import * as completenessPage from "../completeness/index.js";
 import * as settingsPage from "../settings/index.js";
@@ -26,6 +27,7 @@ const NAV = [
   { section: "mysql80", label: "MySQL 8.0", icon: "server", page: mysqlPage, category: "relational" },
   { section: "pgwire", label: "PostgreSQL", icon: "server", page: pgwirePage, category: "relational" },
   { section: "redis", label: "Redis", icon: "database", page: redisPage, category: "nonrelational" },
+  { section: "memcached", label: "Memcached", icon: "zap", page: memcachedPage, category: "nonrelational" },
   { section: "mongo", label: "MongoDB", icon: "leaf", page: mongoPage, category: "nonrelational" },
   { section: "neo4j", label: "Neo4j", icon: "git-branch", page: neo4jPage, category: "nonrelational" },
   { section: "vector", label: "Qdrant", icon: "boxes", page: vectorPage, category: "vector" },
