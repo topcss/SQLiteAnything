@@ -40,6 +40,54 @@ def _in_range(score: float, low: float, low_inc: bool,
     return True
 
 
+def _lex_bound(raw: bytes) -> tuple[int, bytes, bool]:
+    """解析 BYLEX 边界：`-`/`+` 为无穷，`[x` 含、`(x` 不含。"""
+    if raw == b"-":
+        return -1, b"", False
+    if raw == b"+":
+        return 1, b"", False
+    if raw[:1] == b"(":
+        return 0, raw[1:], False
+    if raw[:1] == b"[":
+        return 0, raw[1:], True
+    raise ReplyError("ERR min or max not valid string range item")
+
+
+def _lex_ge(member: bytes, bound: tuple[int, bytes, bool]) -> bool:
+    kind, value, inclusive = bound
+    if kind < 0:
+        return True
+    if kind > 0:
+        return False
+    return member >= value if inclusive else member > value
+
+
+def _lex_le(member: bytes, bound: tuple[int, bytes, bool]) -> bool:
+    kind, value, inclusive = bound
+    if kind > 0:
+        return True
+    if kind < 0:
+        return False
+    return member <= value if inclusive else member < value
+
+
+def _score_rows(sess, key: bytes, low: float, low_inc: bool,
+                high: float, high_inc: bool, rev: bool) -> list[tuple[bytes, float]]:
+    return [row for row in sess.engine.zrangebyscore(key, low, high, rev=rev)
+            if _in_range(row[1], low, low_inc, high, high_inc)]
+
+
+def _limit_rows(rows: list[tuple[bytes, float]],
+                limit: tuple[int, int] | None) -> list[tuple[bytes, float]]:
+    """LIMIT 语义对齐真实 Redis：offset<0 返回空，count<0 不限制。"""
+    if limit is None:
+        return rows
+    offset, count = limit
+    if offset < 0:
+        return []
+    return rows[offset:] if count < 0 else rows[offset:offset + count]
+
+
 def _scan_options(raw: list[bytes]) -> tuple[bytes | None, int]:
     pattern: bytes | None = None
     count = 10
@@ -139,18 +187,25 @@ def cmd_zcount(sess, args: list[bytes]):
 def cmd_zrange(sess, args: list[bytes]):
     check_min(args, 3, "zrange")
     key = args[0]
-    rev = withscores = byscore = bylex = False
+    rev = withscores = False
+    rangetype: bytes | None = None
     limit: tuple[int, int] | None = None
     index = 3
     while index < len(args):
         token = args[index].upper()
         if token == b"BYSCORE":
-            byscore = True
+            if rangetype is not None:
+                raise ReplyError("ERR syntax error")
+            rangetype = b"BYSCORE"
             index += 1
         elif token == b"BYLEX":
-            bylex = True
+            if rangetype is not None:
+                raise ReplyError("ERR syntax error")
+            rangetype = b"BYLEX"
             index += 1
         elif token == b"REV":
+            if rev:
+                raise ReplyError("ERR syntax error")
             rev = True
             index += 1
         elif token == b"WITHSCORES":
@@ -161,13 +216,28 @@ def cmd_zrange(sess, args: list[bytes]):
             index += 3
         else:
             raise ReplyError("ERR syntax error")
-    if byscore or bylex:
-        raise ReplyError("ERR BYSCORE/BYLEX is not supported yet")
-    rows = sess.engine.zrange(key, parse_int(args[1]), parse_int(args[2]), rev=rev)
-    if limit is not None:
-        offset, count = limit
-        offset = max(offset, 0)
-        rows = rows[offset:] if count < 0 else rows[offset:offset + count]
+    if rangetype is None:
+        if limit is not None:
+            raise ReplyError(
+                "ERR syntax error, LIMIT is only supported in combination with "
+                "either BYSCORE or BYLEX")
+        rows = sess.engine.zrange(key, parse_int(args[1]), parse_int(args[2]), rev=rev)
+        return _scored(sess, rows) if withscores else [member for member, _ in rows]
+    if rangetype == b"BYLEX":
+        if withscores:
+            raise ReplyError(
+                "ERR syntax error, WITHSCORES not supported in combination with BYLEX")
+        low_raw, high_raw = (args[2], args[1]) if rev else (args[1], args[2])
+        low = _lex_bound(low_raw)
+        high = _lex_bound(high_raw)
+        rows = [row for row in sess.engine.zrange(key, 0, -1, rev=rev)
+                if _lex_ge(row[0], low) and _lex_le(row[0], high)]
+        rows = _limit_rows(rows, limit)
+        return [member for member, _ in rows]
+    low_raw, high_raw = (args[2], args[1]) if rev else (args[1], args[2])
+    low, low_inc = _bound(low_raw)
+    high, high_inc = _bound(high_raw)
+    rows = _limit_rows(_score_rows(sess, key, low, low_inc, high, high_inc, rev), limit)
     return _scored(sess, rows) if withscores else [member for member, _ in rows]
 
 
@@ -199,12 +269,8 @@ def _range_by_score(sess, key: bytes, low_raw: bytes, high_raw: bytes,
             index += 3
         else:
             raise ReplyError("ERR syntax error")
-    rows = [row for row in sess.engine.zrangebyscore(key, low, high, rev=rev)
-            if _in_range(row[1], low, low_inc, high, high_inc)]
-    if limit is not None:
-        offset, count = limit
-        offset = max(offset, 0)
-        rows = rows[offset:] if count < 0 else rows[offset:offset + count]
+    rows = _score_rows(sess, key, low, low_inc, high, high_inc, rev)
+    rows = _limit_rows(rows, limit)
     return _scored(sess, rows) if withscores else [member for member, _ in rows]
 
 

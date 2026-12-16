@@ -13,7 +13,7 @@
 
 | 中间件 | 状态 | 进程内用例 | 真实环境对比 | 一句话边界 |
 |---|---|---:|---:|---|
-| Redis | full | 106 | 34 | 136 命令；无 Lua/消费组/集群/ACL |
+| Redis | full | 110 | 35 | 136 命令；无 Lua/消费组/集群/ACL |
 | MongoDB | full | 464 | 33 | 38 命令；无多文档事务/Change Streams |
 | Elasticsearch | full | 402 | 26 | 52 路由；单节点，无 scroll/PIT/nested/geo |
 | Neo4j | full | 768 | 36 | Bolt 5.0 + Cypher 子集；无多库/集群/LOAD CSV |

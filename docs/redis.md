@@ -25,7 +25,7 @@
 | 命令数 | 136 条（另有会话级 `QUIT`） |
 | 存储 | 一个 `redis.db`，WAL 模式 |
 | 依赖 | 运行零第三方依赖；测试需要 `redis`（redis-py） |
-| 用例 | 106 个，全部通过真实客户端 + 裸 socket |
+| 用例 | 110 个，全部通过真实客户端 + 裸 socket |
 | 覆盖率 | 引擎 96%，命令族 93%–99%，整体 88% |
 | 适用 | 单机、中小流量、开发/测试环境、边缘业务、把 Redis 当"基础设施之一"而非核心集群 |
 | 不适用 | 需要主从/集群、Lua 脚本、Stream 消费组、超高写入 QPS 的场景 |
@@ -215,12 +215,18 @@ RESP3 下几个命令的**返回形状**与 RESP2 不同，已按真实 Redis �
 |---|---|
 | `ZADD key [NX\|XX] [GT\|LT] [CH] [INCR] score member ...` | 返回新增数；`CH` 返回新增+变更；`INCR` 返回新分值 |
 | `ZSCORE` / `ZMSCORE` / `ZINCRBY` / `ZCARD` / `ZCOUNT` | 分值以浮点返回（RESP2 编码为字符串） |
-| `ZRANGE key start stop [REV] [WITHSCORES] [LIMIT off cnt]` | `BYSCORE`/`BYLEX` 未实现，会报错 |
+| `ZRANGE key start stop [BYSCORE\|BYLEX] [REV] [LIMIT off cnt] [WITHSCORES]` | 索引/BYSCORE/BYLEX 三种模式；BYSCORE/BYLEX 带 `REV` 时参数顺序为 max 在前、min 在后；`LIMIT` 仅 BYSCORE/BYLEX 可用，BYLEX 不支持 `WITHSCORES` |
 | `ZREVRANGE` / `ZRANGEBYSCORE` / `ZREVRANGEBYSCORE` | 支持 `-inf/+inf` 与 `(x` 开区间 |
 | `ZRANK [WITHSCORE]` / `ZREVRANK` | 排名从 0 开始 |
 | `ZREM` / `ZREMRANGEBYRANK` / `ZREMRANGEBYSCORE` | 删空自动删 key |
 | `ZPOPMIN` / `ZPOPMAX [count]` | 不带 count 两种协议都返回扁平 `[member, score]`；带 count 时 RESP2 扁平、RESP3 二元组数组 |
 | `ZRANDMEMBER [count [WITHSCORES]]` / `ZSCAN` | — |
+
+- `ZRANGE key min max BYSCORE [REV] [LIMIT offset count] [WITHSCORES]`：分值边界同 `ZRANGEBYSCORE`（`-inf/+inf`、`(x` 开区间）；带 `REV` 时参数是 `max min`，结果按分值降序，同分成员按字节序降序。
+- `ZRANGE key min max BYLEX [REV] [LIMIT offset count]`：字典序边界 `-`（负无穷）、`+`（正无穷）、`[x`（含）、`(x`（不含）；同分成员按成员字节序比较；带 `REV` 时参数同样是 `max min`，结果按 `(score, member)` 降序。`BYLEX` 不接受 `WITHSCORES`（返回 `ERR syntax error, WITHSCORES not supported in combination with BYLEX`）。
+- `BYLEX` 跨分值：真实 Redis 文档规定仅当集合内所有成员分数相同时行为有定义，分数不同则结果未定义（真实实现依赖内部跳表遍历顺序）。本实现确定性地按成员字节序过滤全部成员，再按 `(score, member)` 升/降序返回；不要依赖跨分值 `BYLEX` 与真实 Redis 逐项一致。
+- `LIMIT offset count`：索引形式（未带 `BYSCORE/BYLEX`）返回 `ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX`；`offset < 0` 返回空，`count < 0` 表示不限制条数（与真实 Redis 对齐，`ZRANGEBYSCORE/ZREVRANGEBYSCORE` 同）。
+- `BYSCORE` 与 `BYLEX` 同时出现、重复 `BYSCORE/BYLEX/REV` 均返回 `ERR syntax error`；非法分值边界返回 `ERR min or max is not a float`，非法字典序边界返回 `ERR min or max not valid string range item`。
 
 ### 4.8 Stream（7）
 
@@ -255,7 +261,7 @@ RESP3 下几个命令的**返回形状**与 RESP2 不同，已按真实 Redis �
 | `EVAL` / `EVALSHA` / `SCRIPT` | 不支持，返回 unknown command | 把逻辑放到应用层 |
 | Stream 消费组 `XGROUP/XREADGROUP/XACK/XPENDING` | 不支持 | 自行用 offset 表实现消费位点 |
 | `CLUSTER` / `SENTINEL` / `REPLICAOF` / `PSYNC` / `WAIT` | 不支持 | 单机使用；需要多机请换真实 Redis |
-| `ZRANGE ... BYSCORE/BYLEX` | 不支持（报错） | 用 `ZRANGEBYSCORE` |
+| `ZRANGE ... BYLEX` 跨分值 | 真实 Redis 文档规定未定义，本实现按成员字节序过滤后按 `(score, member)` 返回 | 只在所有成员同分时使用 `BYLEX` |
 | `ZADD INCR` 与 `GT/LT` 组合 | 语义有偏差 | 避免组合使用 |
 | `BLPOP/BRPOP` | 轮询实现，`timeout=0` 上限 5 秒 | 小延迟可接受；高精度用轮询客户端 |
 | `XREAD BLOCK` | 不阻塞，立即返回 nil | 客户端自行轮询 |
@@ -425,7 +431,7 @@ python run_tests.py                           # 用例 + 覆盖率
 
 测试依赖：`pip install redis`（redis-py 8.2）。
 
-### 8.2 用例分布（Redis 部分 106 个）
+### 8.2 用例分布（Redis 部分 110 个）
 
 | 文件 | 用例数 | 重点 |
 |---|---|---|
@@ -434,7 +440,7 @@ python run_tests.py                           # 用例 + 覆盖率
 | `tests/redis/test_hash.py` | 12 | HSET 计数、HGETALL、HSCAN、HINCRBYFLOAT、HRANDFIELD |
 | `tests/redis/test_list.py` | 20 | 双端 push/pop、负索引、LREM 三种 count、LPOS、RPOPLPUSH/LMOVE、BLPOP 立即返回与超时 |
 | `tests/redis/test_set.py` | 10 | 交并差、SMOVE、SPOP/SRANDMEMBER、SSCAN |
-| `tests/redis/test_zset.py` | 15 | ZADD 全标志、ZRANGE 的 REV/WITHSCORES/LIMIT、开区间、ZPOP、RESP3 形状 |
+| `tests/redis/test_zset.py` | 19 | ZADD 全标志、ZRANGE 索引/BYSCORE/BYLEX、REV/限界/开区间、错误路径、ZPOP、RESP3 形状 |
 | `tests/redis/test_stream.py` | 17 | XADD ID 规则、MAXLEN、XRANGE/XREAD、XDEL/XTRIM、RESP3 map |
 
 ### 8.3 覆盖率（`coverage`，行覆盖）
@@ -503,6 +509,7 @@ python run_tests.py                           # 用例 + 覆盖率
 | 发布订阅 | 跨进程/跨机（经主从） | 仅进程内 |
 | 过期清理 | 惰性 + 定期采样 | 仅惰性 |
 | SCAN 保证 | 弱保证 | 偏移量，增删时可能重复/漏 |
+| `ZRANGE ... BYLEX` 跨分值 | 文档规定未定义（依赖跳表遍历） | 确定性按成员字节序过滤后按 `(score, member)` 返回 |
 | 逻辑库 | 16（可配） | 16（可配） |
 | 认证 | ACL 多用户 | 单密码 |
 | `INFO` 指标 | 真实运行指标 | 部分占位 |

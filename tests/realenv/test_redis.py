@@ -1066,6 +1066,84 @@ class RedisSemanticsParity(RedisParity):
         finally:
             self.close_client(client)
 
+    # ------------------------------------------------------------ ZRANGE BYSCORE/BYLEX
+
+    def test_s09_zrange_by_score_and_lex(self):
+        client = self.client()
+        key = self.prefix + ":by-score"
+        lex = self.prefix + ":by-lex"
+        try:
+            client.execute_command("ZADD", key, 1, "a", 2, "b", 2, "b2", 3, "c")
+            self.assertEqual(
+                [_decode(v) for v in client.execute_command(
+                    "ZRANGE", key, 1, 2, "BYSCORE")],
+                ["a", "b", "b2"],
+            )
+            self.assertEqual(
+                [_decode(v) for v in client.execute_command(
+                    "ZRANGE", key, "(3", "(1", "BYSCORE", "REV")],
+                ["b2", "b"],
+            )
+            self.assertEqual(
+                client.execute_command(
+                    "ZRANGE", key, "-inf", "+inf", "BYSCORE", "LIMIT", 1, 2,
+                    "WITHSCORES"),
+                [b"b", b"2", b"b2", b"2"],
+            )
+            self.assertEqual(
+                client.execute_command(
+                    "ZRANGE", key, "-inf", "+inf", "BYSCORE", "LIMIT", -1, 2),
+                [],
+            )
+
+            client.execute_command("ZADD", lex, 0, "a", 0, "b", 0, "c", 0, "d")
+            self.assertEqual(
+                [_decode(v) for v in client.execute_command(
+                    "ZRANGE", lex, "[b", "[d", "BYLEX")],
+                ["b", "c", "d"],
+            )
+            self.assertEqual(
+                [_decode(v) for v in client.execute_command(
+                    "ZRANGE", lex, "+", "-", "BYLEX", "REV")],
+                ["d", "c", "b", "a"],
+            )
+            self.assertEqual(
+                [_decode(v) for v in client.execute_command(
+                    "ZRANGE", lex, "+", "-", "BYLEX", "REV", "LIMIT", 1, 2)],
+                ["c", "b"],
+            )
+            self.assertEqual(
+                client.execute_command("ZRANGE", lex, "[", "+", "BYLEX"),
+                [b"a", b"b", b"c", b"d"],
+            )
+
+            for argv, message in (
+                (("ZRANGE", key, 0, -1, "BYSCORE", "BYLEX"), "syntax error"),
+                (
+                    ("ZRANGE", key, 0, -1, "LIMIT", 1, 2),
+                    "syntax error, LIMIT is only supported in combination with "
+                    "either BYSCORE or BYLEX",
+                ),
+                (
+                    ("ZRANGE", lex, 0, -1, "BYLEX", "WITHSCORES"),
+                    "syntax error, WITHSCORES not supported in combination with BYLEX",
+                ),
+                (
+                    ("ZRANGE", key, "bad", 2, "BYSCORE"),
+                    "min or max is not a float",
+                ),
+                (
+                    ("ZRANGE", lex, 0, 10, "BYLEX"),
+                    "min or max not valid string range item",
+                ),
+            ):
+                with self.subTest(argv=argv):
+                    with self.assertRaises(redis.ResponseError) as ctx:
+                        client.execute_command(*argv)
+                    self.assertEqual(message, str(ctx.exception))
+        finally:
+            self.close_client(client)
+
 
 # ================================================================ RESP3
 

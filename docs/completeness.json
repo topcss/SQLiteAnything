@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-16",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -7,8 +7,8 @@
       "label": "Redis",
       "status": "full",
       "summary": "136 条命令、RESP2/RESP3、事务与发布订阅；单机单写者。",
-      "tests": 106,
-      "parity": 34,
+      "tests": 110,
+      "parity": 35,
       "capabilities": [
         {
           "name": "连接/服务/键空间",
@@ -18,7 +18,7 @@
         {
           "name": "字符串/哈希/列表/集合/有序集合",
           "status": "full",
-          "note": "含 TTL、SCAN、BLPOP"
+          "note": "含 TTL、SCAN、BLPOP、ZRANGE BYSCORE/BYLEX"
         },
         {
           "name": "事务与 WATCH",
