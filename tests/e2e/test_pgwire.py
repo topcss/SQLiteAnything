@@ -129,6 +129,38 @@ class PgWireE2E(SingleServeCase):
         for name in names:
             self.drop_table(name)
 
+    def test_c08_pg_catalog_casts_and_functions(self):
+        """C08 pg_database/pg_attribute、:: 转换与目录函数经 psycopg 可用。"""
+        name = f"e2e_{self.prefix.replace('-', '_')}"
+        with self.connect() as conn:
+            conn.execute(
+                f"create table if not exists {name}"
+                "(id integer primary key, label varchar(20) not null default 'x')")
+            conn.commit()
+            databases = conn.execute(
+                "select datname from pg_database where datallowconn = true").fetchall()
+            self.assertIn(("postgres",), databases)
+            columns = conn.execute(
+                "select a.attname, format_type(a.atttypid, a.atttypmod) as data_type "
+                "from pg_catalog.pg_attribute a "
+                "join pg_catalog.pg_class c on c.oid = a.attrelid "
+                "where c.relname = %s and a.attnum > 0 and not a.attisdropped "
+                "order by a.attnum", (name,)).fetchall()
+            self.assertEqual([row[0] for row in columns], ["id", "label"])
+            self.assertEqual(columns[1][1], "character varying(20)")
+            row = conn.execute(
+                "select current_setting('server_version_num')::int, "
+                "'4'::text, 'true'::bool, pg_table_is_visible(1), "
+                "has_schema_privilege(2200, 'USAGE'), "
+                "pg_total_relation_size(1), pg_encoding_to_char(6), "
+                "current_schemas(false)").fetchone()
+            self.assertEqual(row[:3], (160002, "4", True))
+            self.assertEqual(row[3:7], (True, True, 0, "UTF8"))
+            self.assertEqual(row[7], "{public}")
+            conn.commit()
+        self.assert_alive()
+        self.drop_table(name)
+
 
 if __name__ == "__main__":
     unittest.main()

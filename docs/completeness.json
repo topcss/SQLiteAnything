@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-16",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -179,14 +179,24 @@
       "name": "pgwire",
       "label": "PostgreSQL (pgwire)",
       "status": "full",
-      "summary": "PostgreSQL 3.0 wire、单文件 SQLite、单库映射；表/行浏览与只读 SQL。",
-      "tests": 71,
+      "summary": "PostgreSQL 3.0 wire、单文件 SQLite、单库映射；模式/表/视图、`::` 类型转换与最小 pg_catalog 目录；表/行浏览与只读 SQL。",
+      "tests": 102,
       "parity": 32,
       "capabilities": [
         {
           "name": "PostgreSQL wire 3.0",
           "status": "full",
-          "note": "启动/简单查询/扩展查询"
+          "note": "启动/简单查询/扩展查询/预处理参数"
+        },
+        {
+          "name": "pg_catalog 目录兼容",
+          "status": "partial",
+          "note": "pg_database/pg_attribute/pg_attrdef/pg_description/pg_class/pg_namespace/pg_tables + 常用目录函数；无 pg_type/pg_proc/information_schema"
+        },
+        {
+          "name": ":: 类型转换",
+          "status": "full",
+          "note": "expr::type 覆盖常用类型与链式转换；::regclass 保留原值"
         },
         {
           "name": "表与行浏览",
@@ -205,8 +215,9 @@
         }
       ],
       "gaps": [
-        "复杂 PostgreSQL 类型/扩展",
-        "多库/角色/权限",
+        "pg_type/pg_proc/pg_constraint 等其余 pg_catalog 目录与 information_schema",
+        "数组类型、枚举/复合/范围类型",
+        "多库/角色/真实权限 ACL",
         "控制台写操作"
       ]
     },

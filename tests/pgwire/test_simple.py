@@ -161,7 +161,6 @@ class SimpleQueryTest(unittest.TestCase):
         cases = {
             "COPY s TO STDOUT": "0A000",
             "LISTEN channel": "0A000",
-            "SELECT id::text FROM s": "0A000",
             "INSERT INTO s VALUES (1) RETURNING id": "0A000",
             "TRUNCATE s": "0A000",
             "PRAGMA journal_mode": "0A000",

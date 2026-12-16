@@ -28,8 +28,8 @@
 | 默认端口 | `5432`（`app.ini` 的 `[pgwire] port` 或命令行可改） |
 | 单库 | 所有客户端的 database 名都落到同一个 `pgwire.db`（差异见第 10 节） |
 | 控制台 | `#/pgwire`：表清单、列结构、前 100 行预览、只读 SQL 试跑 |
-| 用例 | **71 个进程内用例**（7 个文件，全部手写 PostgreSQL 报文） |
-| 已验证方式 | 原始 socket 逐条断言报文；psycopg 3.3.9 手动联调；psql/psycopg2/JDBC/SQLAlchemy 未安装 |
+| 用例 | **102 个进程内用例**（8 个文件，全部手写 PostgreSQL 报文） |
+| 已验证方式 | 原始 socket 逐条断言报文；psycopg 3.3.10（临时 venv）跑 e2e + 手动联调；psql/psycopg2/JDBC/SQLAlchemy 未安装 |
 
 **适合**：本地开发/CI 的 PostgreSQL 替身、跑单元测试与 SQLAlchemy/psycopg 迁移脚本、
 离线环境、把数据放在一个可拷走的 `.db` 里。
@@ -76,8 +76,9 @@ SELECT * FROM users;
 
 > 连接后可用的启动查询：`SELECT version()`、`current_database()`、
 > `SELECT current_schema()`、`SELECT current_user`、`SHOW server_version`、
-> `SET ...`、`SELECT CAST('test' AS VARCHAR(60))` 等；`\d`/`\dt` 需要完整
-> `pg_catalog`，本模块只提供最小 `pg_tables`/`pg_class`/`pg_namespace`，见第 5 节。
+> `SET ...`、`SELECT CAST('test' AS VARCHAR(60))`、`SELECT current_setting('server_version_num')::int` 等；
+> `pg_catalog` 提供最小目录（`pg_tables`/`pg_class`/`pg_namespace`/`pg_attribute`/`pg_attrdef`/
+> `pg_description`/`pg_database` + 常用目录函数），完整 `pg_catalog` 与 `information_schema` 不做，见第 5 节。
 
 ### 2.3 psycopg
 
@@ -237,12 +238,13 @@ ErrorResponse `E` 至少包含：
 本机实际做过三层验证：
 
 1. 用原始 socket 按 PostgreSQL 文档逐字节构造报文（`tests/pgwire/helper.py`），
-   验证上表所有消息序列、SQLSTATE、OID 与文本格式（71 个用例，不依赖第三方库）；
+   验证上表所有消息序列、SQLSTATE、OID 与文本格式（102 个用例，不依赖第三方库）；
 2. 把 psql / psycopg / SQLAlchemy / JDBC 连接后常发的 24 条启动语句写成用例
    （`tests/pgwire/test_simple.py::STARTUP_QUERIES`），逐条断言不报错；
-3. 用本机已装的 **psycopg 3.3.9** 手动联调（只作验证，不写进测试依赖）：连接、
-   简单查询、扩展查询、`prepare=True`、`executemany`、二进制结果、Decimal/JSON/
-   UUID/timestamp/bytea 往返、事务回滚、明文口令认证均通过。
+3. 用 psycopg 3.3.10（临时 venv，只作验证，不写进测试依赖）跑 `tests/e2e/test_pgwire.py`
+   并手动联调：连接、简单查询、扩展查询、`prepare=True`、`executemany`、二进制结果、
+   Decimal/JSON/UUID/timestamp/bytea 往返、事务回滚、明文口令认证、`pg_database`/
+   `pg_attribute`/`::` 转换/目录函数均通过。
 
 **没有验证**的是 psql、psycopg2、JDBC、SQLAlchemy（本机未安装）以及这些客户端连接
 阶段可能发出的全部 SQL。如果你的客户端在连接阶段发了本模块没覆盖的语句，会得到显式
@@ -294,7 +296,16 @@ ErrorResponse `E` 至少包含：
   `current_schema()`、`current_user`、`session_user`、`current_role`、
   `current_catalog`、`pg_backend_pid()`、`now()`、`pg_is_in_recovery()`、
   `current_setting(name[, missing_ok])`、`set_config(name, value, local)`；
-- 字符串：单引号、双引号标识符、`$tag$...$tag$`、`--` 与 `/* */` 注释、`CAST(expr AS 类型)`；
+- 目录：`pg_catalog` 虚拟表 `pg_class` / `pg_namespace` / `pg_tables` /
+  `pg_attribute` / `pg_attrdef` / `pg_description` / `pg_database`（单库一行，
+  `datname` 取客户端库名）；目录函数 `pg_table_is_visible`、`has_schema_privilege`、
+  `has_table_privilege`、`has_database_privilege`、`has_sequence_privilege`、
+  `obj_description`、`col_description`、`shobj_description`、`format_type`、
+  `current_schemas`、`pg_total_relation_size`、`pg_encoding_to_char`、`pg_get_expr`
+  （语义与限制见 5.2）；
+- 类型转换：`CAST(expr AS 类型)`、`expr::type`（支持常见类型、`pg_catalog.` 前缀、
+  `(n)`/`(p,s)` 修饰与链式转换；简单查询与扩展/预处理语句都可用，限制见 5.2）；
+- 字符串：单引号、双引号标识符、`$tag$...$tag$`、`--` 与 `/* */` 注释；
 - 多语句（`Q`）与 `$1..$n` 参数（扩展查询）。
 
 ### 4.4 类型 OID
@@ -350,7 +361,7 @@ ErrorResponse `E` 至少包含：
 |---|---|
 | `COPY`（含 `COPY ... TO STDOUT`） | `0A000` |
 | `LISTEN` / `UNLISTEN` / `NOTIFY` | `0A000` |
-| PostgreSQL `::` 类型转换 | `0A000`，提示改用 `CAST(...)` |
+| 无法定位操作数的 `::`（极少数表达式位置，如算子之后） | `0A000`，提示改用 `CAST(...)` |
 | `INSERT/UPDATE/DELETE ... RETURNING` | `0A000`，提示另发 SELECT |
 | `TRUNCATE`、`MERGE`、`DO`、`CALL`、`COMMENT ON` | `0A000` |
 | `GRANT` / `REVOKE` / `REINDEX` / `CLUSTER` / `CHECKPOINT` | `0A000` |
@@ -367,7 +378,7 @@ ErrorResponse `E` 至少包含：
 | 真实 TLS / GSSAPI | 回 `N`，不加密；口令明文 |
 | 认证 | 只支持 Trust 与明文口令；不支持 SCRAM-SHA-256、MD5、peer、证书 |
 | 二进制结果 | 只覆盖 int/bool/float/text/bytea；其它类型回文本字节 |
-| 参数类型未指定（OID 0） | 先按 SQL 上下文猜（`WHERE col = $1`/`INSERT VALUES`/`LIMIT`/`CAST`），猜不出按文本（25）回报 |
+| 参数类型未指定（OID 0） | 先按 SQL 上下文猜（`WHERE col = $1`/`INSERT VALUES`/`LIMIT`/`CAST`/`$1::type`），猜不出按文本（25）回报 |
 | database 名 | 任意库名都接受并落到同一个 `pgwire.db`；`current_database()` 回客户端名 |
 | schema | 支持自定义模式：`CREATE SCHEMA s`、`s.t` / `s.v`、`DROP SCHEMA ... CASCADE`；`public.` / `pg_catalog.` 前缀仍会去掉；没有所有权/ACL，`ALTER SCHEMA` 不支持 |
 | `search_path` | 只影响未限定表名解析（取第一个存在的模式）与 `current_schema()`；不做多级回退，不改变 `pg_catalog` 的隐式优先级 |
@@ -376,16 +387,19 @@ ErrorResponse `E` 至少包含：
 | 预处理语句 | 只存在连接内存里，断开即消失；不支持 SQL 级 `PREPARE` |
 | `CancelRequest` | 只关闭那条取消连接，不取消原查询 |
 | `now()` | 在改写时取一次 UTC 时间格式化；不是事务开始时间 |
-| `CAST` | 目标类型换成 SQLite 存储类（TEXT/INTEGER/REAL/BLOB），避免日期串被截成数字 |
-| `\d` / `\dt` | 只提供最小 `pg_tables`/`pg_class`/`pg_namespace` 视图，完整 `pg_catalog` 不做 |
+| `CAST` / `::` | 目标类型换成 SQLite 存储类（TEXT/INTEGER/REAL/BLOB），避免日期串被截成数字；支持 `int`/`int2`/`int4`/`int8`/`bigint`/`text`/`varchar`/`char`/`name`/`numeric`/`bool`/`float`/`real`/`double precision`/`date`/`time`/`timestamp`/`timestamptz`/`bytea`/`json`/`jsonb`/`uuid`/`oid`、`pg_catalog.` 前缀、`(n)`/`(p,s)` 修饰、`[]` 与链式转换（简单查询 + 扩展/预处理语句）。字面量折叠：`'42'::int` → `42`、`'true'::bool` → `TRUE`、`true::text` → `'true'`，非法整数/布尔字面量报 `22P02`；`::regclass`/`::regtype` 保留原值（不做 OID 解析）；数组类型转换按 TEXT；类型名不区分大小写 |
+| `pg_catalog` 虚拟表 | `pg_class`/`pg_namespace`/`pg_tables`/`pg_attribute`/`pg_attrdef`/`pg_description`/`pg_database`：`pg_attribute` 来自 SQLite 表和视图的列（`atttypid`/`atttypmod`/`attlen` 由声明类型映射，`attnotnull`/`atthasdef` 取 `PRAGMA table_info`；没有删除列、数组/枚举类型元数据）；`pg_attrdef.adbin` 是 SQLite 默认值原文，`pg_get_expr()` 原样返回；`pg_description` 恒为空（SQLite 无注释）；`pg_database` 只有当前会话一行（`oid=16384`、`encoding=6`、`datallowconn=true`、`datistemplate=false`、`datcollate/datctype='C'`）。这些是每连接 TEMP 视图（不落盘），DDL 后即时生效；仍无 `pg_type`/`pg_proc`/`pg_constraint`/`pg_index`/`pg_depend`/`pg_sequence`/`pg_am`/`pg_inherits`/`pg_roles` |
+| 目录函数 | `pg_table_is_visible(oid)` 恒 true（NULL 回 NULL）；`has_schema_privilege`/`has_table_privilege`/`has_database_privilege`/`has_sequence_privilege` 恒 true（任一 NULL 回 NULL）；`obj_description`/`col_description`/`shobj_description` 恒 NULL；`format_type(oid, typmod)` 返回规范展示名（`integer`/`character varying(20)`/`numeric(10,2)` 等，未知 OID 回 NULL）；`current_schemas(include_implicit)` 返回 PG 文本数组字面量（如 `{pg_catalog,public}`），但不是真数组类型、`= ANY(current_schemas(...))` 仍不支持；`pg_total_relation_size(oid)` 恒 0（bigint）；`pg_encoding_to_char(6)` → `UTF8`、`(0)` → `SQL_ASCII`、其它 → `UTF8`；`pg_get_expr()` 返回第一个入参文本 |
+| `\d` / `\dt` | 只提供上面两行的最小目录；psql `\d` 依赖的 `pg_type`/`pg_constraint`/`pg_index` 等未实现，完整 `pg_catalog` 不做 |
 | 数组/枚举/复合类型/范围 | 不支持；声明成这些类型会按 TEXT 处理 |
 | `information_schema` | 未提供，查询会 `42P01` |
 
 ### 5.3 明确不做
 
 复制、逻辑解码、热备、连接池、行级锁/死锁检测、`pg_stat_activity`、
-`pg_settings`、PL/pgSQL、扩展/自定义类型、权限系统、`VACUUM FULL`、
-`COPY` 协议、通知推送、真实 SSL 证书。
+`pg_settings`、PL/pgSQL、扩展/自定义类型、权限系统（目录函数只回常量，不是真 ACL）、
+`VACUUM FULL`、`COPY` 协议、通知推送、真实 SSL 证书、其余 `pg_catalog` 目录
+（`pg_type`/`pg_proc`/`pg_constraint`/`pg_index`/`pg_depend` 等）、`information_schema`。
 
 ## 6. 技术架构
 
@@ -398,6 +412,7 @@ ErrorResponse `E` 至少包含：
 server/pgwire/wire.py     消息编解码：读帧/写帧、Startup、Error/Notice、RowDescription
 server/pgwire/core.py     PgWireMiddleware / PgWireHandler：握手、认证、连接循环、门户状态机
 server/pgwire/sql.py      SQL 切分/改写/分类/执行、事务状态、SQLite 错误 → SQLSTATE
+server/pgwire/catalog.py   pg_catalog 虚拟表（TEMP 视图）+ 目录函数（按连接注册）
 server/pgwire/types.py    OID/typlen/typmod、文本/二进制编解码
    │  sqlite3（标准库）
    ▼
@@ -413,9 +428,10 @@ ui/pgwire/index.js        控制台页面：表/列/数据/SQL 试跑
 2. `Q`：`split_statements()` 按分号切（跳过引号/注释/`$$`）；
 3. `Session.execute()`：`strip_comments()` → `classify()` 判断语句类别；
 4. `apply_compat()`：把 `version()`/`current_user`/`now()`/`current_setting()` 等换成
-   字面量；`normalize_casts()`：把 `CAST(... AS PG类型)` 换成 SQLite 存储类；
+   字面量；`normalize_casts()`：把 `expr::type` 改写成 `CAST(expr AS type)`（字面量
+   折叠）并把 `CAST(... AS PG类型)` 换成 SQLite 存储类；
 5. `rewrite_sql()`：`$n` → `?`（记录绑定顺序）、去 `pg_catalog.`/`public.` 前缀、
-   拒绝 `::`；
+   拒绝无法改写的 `::`；
 6. 执行：读语句直接 `conn.execute()`；写语句在事务外先 `BEGIN IMMEDIATE`，成功
    `COMMIT`、失败 `ROLLBACK`；
 7. `infer_columns()`：列名取 SQLite `cursor.description`，OID 按声明类型/表达式/运行值
@@ -445,6 +461,9 @@ ui/pgwire/index.js        控制台页面：表/列/数据/SQL 试跑
 - 初始化时重建 3 个只读视图：`pg_tables`（schemaname/tablename/tableowner/…）、
   `pg_class`（oid/relname/relnamespace/relkind）、`pg_namespace`（pg_catalog/public/
   自定义模式）；
+- 每条 PG 连接另建 4 个 TEMP 视图 `pg_database`/`pg_attribute`/`pg_attrdef`/
+  `pg_description`，并用 `sqlite3` 的 `create_function` 注册目录函数；TEMP 对象只在
+  当前连接可见、不写入 `pgwire.db`，所以控制台/其它连接看不到也不会被污染；
 - SQLite 动态类型：声明 `VARCHAR(60)` 仍可存数字，只是 RowDescription 报 1043；
 - bool 存 0/1，输出 `t`/`f`；BLOB 输出 `\x` 十六进制；JSON/JSONB 存文本，不做规范化；
 - 时间用文本存（`YYYY-MM-DD HH:MM:SS[.ffffff][+00]`），未做时区换算。
@@ -493,7 +512,7 @@ python main.py serve
 | 连接后立刻断开 | 认证失败 `28P01` 或协议号不对 | 检查 `auth` 与客户端口令 |
 | `database is locked` / `55P03` | 另一个连接在写，超过 5 秒 | 重试；或缩短写事务 |
 | `表不存在` | 客户端库名/连接落到别的文件 | 本模块单库，所有库名共用 `pgwire.db` |
-| `\d` 报错 | 完整 pg_catalog 未实现 | 用控制台或 `SELECT * FROM pg_tables` |
+| `\d` 报错 | psql `\d` 依赖的 `pg_type`/`pg_constraint` 等未实现 | 用控制台，或查 `pg_tables` / `pg_attribute` |
 | 中文乱码 | 客户端编码不是 UTF8 | `SET client_encoding TO 'UTF8'`，或连接参数指定 UTF-8 |
 
 ## 8. 测试与覆盖
@@ -507,7 +526,7 @@ python -m unittest discover -s tests/pgwire -t .
 只跑本模块，不依赖 psycopg/psycopg2；测试进程内起服务（临时目录 + `Server(port=0)`），
 用 `socket` 手写 StartupMessage / Query / Parse / Bind / Execute / Sync 字节。
 
-### 8.2 用例分布（71 个）
+### 8.2 用例分布（102 个）
 
 | 文件 | 用例 | 覆盖 |
 |---|---:|---|
@@ -517,7 +536,8 @@ python -m unittest discover -s tests/pgwire -t .
 | `test_transactions.py` | 9 | BEGIN/COMMIT/ROLLBACK、失败事务 E + 25P02、失败后 COMMIT→ROLLBACK、重复 BEGIN 警告、SAVEPOINT、两连接隔离 |
 | `test_extended.py` | 19 | 完整扩展序列、参数 OID、上下文参数类型推断、类型转换、二进制参数/结果、Describe、错误恢复、Close、PortalSuspended、空扩展查询、Flush |
 | `test_types.py` | 8 | 17 种声明类型 OID/长度、文本格式、值推断、浮点格式、NULL、timestamp/typmod、二进制降级、bool 二进制回环 |
-| `test_connections.py` | 4 | 两连接独立会话、异常断开回滚、连接计数、并发读 |
+| `test_connections.py` | 5 | 两连接独立会话、异常断开回滚、连接计数、并发读 |
+| `test_catalog.py` | 31 | `pg_database`（含客户端库名）、`pg_attribute`（列/类型/typmod/默认值/DDL 即时生效）、`pg_description`/`pg_attrdef`、`::` 单测与协议级（简单/扩展/参数/链式/regclass/22P02）、目录函数、dbx 真实查询、目录列 OID |
 
 ### 8.3 已验证的行为
 
@@ -534,6 +554,11 @@ python -m unittest discover -s tests/pgwire -t .
   json/jsonb 二进制参数；
 - 模式：`CREATE/DROP SCHEMA`、`s.t` / `s.v`、`search_path` 未限定名解析、
   `current_schema()`、`pg_namespace`/`pg_tables` 中的 schemaname、`42P06`/`2BP01`/`3F000`；
+- 目录：`pg_database` 单行/客户端库名、`pg_attribute` 列与类型 OID/typmod/默认值、
+  `pg_attrdef` + `pg_get_expr`、`pg_description` 空表、`format_type`/`current_schemas`/
+  `pg_table_is_visible`/`has_*_privilege`/`pg_total_relation_size`/`pg_encoding_to_char`；
+  dbx 的 `list_databases_sql`、`visible_table_schema_sql`、`view comments_query`；
+- `::` 转换：字面量/列/表达式/参数、链式、`pg_catalog.` 前缀、`regclass`、`22P02`；
 - 边界：中文、emoji、字符串内分号、`$$` 引号、BLOB 二进制；
 - 错误：`42601`/`42P01`/`42703`/`23505`/`0A000`/`28P01`/`25P02` 等；
 - 真实客户端（手动、非用例）：psycopg 3.3.9 的连接、简单/扩展查询、
@@ -578,7 +603,7 @@ python -m unittest discover -s tests/pgwire -t .
    函数集只有 SQLite 提供的那些。
 7. **`CAST` 改写**：目标类型换成 SQLite 存储类，日期串不会被 NUMERIC 亲和性截断，
    但与 PG 的精确舍入/格式规则不完全一致。
-8. **不支持 RETURNING / `::` / TRUNCATE / MERGE / DO / CALL / COMMENT / GRANT**：
+8. **不支持 RETURNING / TRUNCATE / MERGE / DO / CALL / COMMENT / GRANT**：
    显式 `0A000`。
 9. **不支持 COPY / LISTEN / NOTIFY**：显式 `0A000`。
 10. **没有服务器端游标**：不支持 `DECLARE`/`FETCH`；只有扩展查询的 `max_rows`
@@ -586,8 +611,10 @@ python -m unittest discover -s tests/pgwire -t .
 11. **预处理语句生命周期**：只存在当前连接内存里，断开即失效；没有 SQL `PREPARE`。
 12. **`SET` 多为空操作**：只更新会话设置供 `SHOW`/`current_setting()` 读取，
     不改变隔离级别、`search_path`、超时等行为。
-13. **catalog 极简**：只有 `pg_tables`/`pg_class`/`pg_namespace` 三个视图；
-    没有 `information_schema`、`pg_settings`、`pg_stat_activity`。
+13. **catalog 最小兼容**：提供 `pg_tables`/`pg_class`/`pg_namespace`/
+    `pg_attribute`/`pg_attrdef`/`pg_description`/`pg_database` 与常用目录函数（常量语义），
+    没有 `pg_type`/`pg_proc`/`pg_constraint`/`pg_index`/`pg_depend`、`information_schema`、
+    `pg_settings`、`pg_stat_activity`。
 14. **`Describe` 预执行 SELECT**：用同类型字面量跑一次只读查询拿列名/列数；
     写语句在 Describe 阶段不执行。
 15. **错误翻译**：SQLite 英文错误映射到近似 SQLSTATE；`POSITION` 基本不提供，
@@ -602,12 +629,16 @@ python -m unittest discover -s tests/pgwire -t .
 
 ## 11. 扩展指南
 
-### 11.1 增加一个 PG 兼容标量
+### 11.1 增加一个 PG 兼容标量 / 目录函数
 
 1. 在 `server/pgwire/sql.py` 的 `_ZERO_ARG_FUNCS` 或 `_KEYWORDS` 加名字；
 2. 在 `_compat_scalar()` 里返回 `(SQL 字面量, 列名)`；
 3. 在 `_infer_type()` 的 `_function_type()` 里给返回类型；
 4. 在 `tests/pgwire/test_simple.py::STARTUP_QUERIES` 或新用例里断言。
+
+带列参数的函数（如 `format_type(a.atttypid, a.atttypmod)`）不能用字面量替换：在
+`server/pgwire/catalog.py::_register_functions()` 用 `conn.create_function()` 注册（每连接），
+并在 `sql.py::_function_type()` 给返回类型；目录虚拟表在 `catalog.TABLE_COLUMNS` 登记静态列类型。
 
 ### 11.2 增加一个类型 OID
 
@@ -637,8 +668,10 @@ python -m unittest discover -s tests/pgwire -t .
 ## 12. FAQ / 排错
 
 **Q1：psql 能连上，但 `\d` / `\dt` 报错？**
-本模块只提供最小 `pg_tables`/`pg_class`/`pg_namespace`，没有完整 `pg_catalog`
-（`pg_attribute`、`pg_get_userbyid` 等）。用 `SELECT * FROM pg_tables;` 或控制台看表结构。
+本模块提供最小 `pg_catalog`（`pg_tables`/`pg_class`/`pg_namespace`/`pg_attribute`/
+`pg_attrdef`/`pg_description`/`pg_database` 与常用目录函数），但没有 `pg_type`/
+`pg_constraint`/`pg_index`/`pg_get_userbyid` 等 psql `\d` 依赖的目录。用
+`SELECT * FROM pg_tables;` / `SELECT * FROM pg_attribute;` 或控制台看表结构。
 
 **Q2：认证失败（`28P01`）？**
 `app.ini [pgwire] auth = user:pass` 时，客户端 StartupMessage 的 user 必须等于 `user`，
@@ -647,7 +680,11 @@ python -m unittest discover -s tests/pgwire -t .
 **Q3：psycopg/SQLAlchemy 连接时报“表/函数不存在”？**
 把报错 SQL 记下来，通常是某个启动查询没覆盖。常见已有：`version()`、
 `current_database()`、`SHOW ...`、`SET ...`、`CAST(... AS VARCHAR(60))`、
-`pg_catalog.set_config(...)`、`current_setting(...)`。没有的按第 11.1 节加 compat。
+`expr::type`、`pg_catalog.set_config(...)`、`current_setting(...)`、`pg_database`/
+`pg_attribute`/`pg_description`/`pg_attrdef` 与目录函数（`pg_table_is_visible`、
+`has_schema_privilege`、`obj_description`、`col_description`、`format_type`、
+`current_schemas`、`pg_total_relation_size`、`pg_encoding_to_char`）。
+没有的按第 11.1 节加 compat。
 
 **Q4：`database is locked` 怎么办？**
 SQLite 单写者。写事务尽量短；另一个连接长时间写事务会让后来者等 5 秒后拿到
@@ -657,8 +694,11 @@ SQLite 单写者。写事务尽量短；另一个连接长时间写事务会让�
 这是声明版本：`PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows`，
 只用于让客户端判断协议能力，不对应真实 PG 服务。
 
-**Q6：`id::text` 为什么不支持？**
-SQLite 没有 `::` 语法；本模块显式报 `0A000`，请改写成 `CAST(id AS TEXT)`。
+**Q6：`id::text` 支持了吗？有没有边界？**
+支持：`normalize_casts()` 会把 `expr::type` 改写成 `CAST(expr AS type)`（字面量直接折叠，
+非法整数/布尔字面量报 `22P02`），简单查询与扩展/预处理语句都走这一层。边界：
+`::regclass`/`::regtype` 保留原值不做 OID 解析；数组类型转换按 TEXT；无法定位操作数的
+`::`（如少数算子之后）仍报 `0A000`，改写为 `CAST(...)` 即可。
 
 **Q7：`INSERT ... RETURNING` 为啥报错？**
 未实现 RETURNING；先 INSERT，再发一条 SELECT 取回数据。
@@ -672,10 +712,11 @@ date/timestamp 以文本存，`now()` 取改写时的 UTC 时间（不是事务�
 `\x` 文本格式。
 
 **Q10：能连真实客户端吗？**
-能。psycopg 3.3.9 已手动验证通过：连接、简单/扩展查询、`prepare=True`、
-`executemany`、二进制结果、Decimal/JSON/UUID/timestamp/bytea 往返、事务回滚、
-明文口令认证。psql、psycopg2、JDBC、SQLAlchemy 本机未安装，**未做这些客户端的联调**；
-协议层验证是 71 个原始 socket 用例。真实客户端如遇问题，按第 3.6 节思路补 compat 或用例。
+能。psycopg 3.3.10（临时 venv）已跑通 `tests/e2e/test_pgwire.py` 并手动验证：连接、
+简单/扩展查询、`prepare=True`、`executemany`、二进制结果、Decimal/JSON/UUID/
+timestamp/bytea 往返、事务回滚、明文口令认证、`pg_database`/`pg_attribute`/`::` 转换/
+目录函数。psql、psycopg2、JDBC、SQLAlchemy 本机未安装，**未做这些客户端的联调**；
+协议层验证是 102 个原始 socket 用例。真实客户端如遇问题，按第 3.6 节思路补 compat 或用例。
 
 **Q11：怎么查看当前有哪些连接/统计？**
 本模块不维护 `pg_stat_activity`；控制台首页能看到数据文件大小与表清单，

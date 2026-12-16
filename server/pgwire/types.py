@@ -97,6 +97,22 @@ NAMES = {
 }
 
 
+#: ``format_type()`` 的规范展示名（与 ``pg_type.typname`` 拼写不同）
+FORMAT_NAMES = {
+    BOOL: "boolean",
+    INT2: "smallint",
+    INT4: "integer",
+    INT8: "bigint",
+    VARCHAR: "character varying",
+    BPCHAR: "character",
+    FLOAT4: "real",
+    FLOAT8: "double precision",
+    TIME: "time without time zone",
+    TIMESTAMP: "timestamp without time zone",
+    TIMESTAMPTZ: "timestamp with time zone",
+}
+
+
 def size_of(oid: int) -> int:
     """类型长度（typlen）；未知类型按变长 -1 处理。"""
     return SIZES.get(int(oid), -1)
@@ -105,6 +121,45 @@ def size_of(oid: int) -> int:
 def name_of(oid: int) -> str:
     """OID 对应的 PG 类型名；未知类型回 ``unknown``。"""
     return NAMES.get(int(oid), f"unknown({oid})")
+
+
+def format_type_name(oid: int, typmod: int = -1) -> str | None:
+    """``format_type(oid, typmod)`` 的展示名；未知 OID 回 ``None``（SQL NULL）。
+
+    varchar/char 带 ``(n)``（typmod = n+4）、numeric 带 ``(p,s)``、
+    timestamp/time 带 ``(n)`` 精度（如 ``timestamp(3) without time zone``）。
+    """
+    try:
+        oid = int(oid)
+    except (TypeError, ValueError):
+        return None
+    base = FORMAT_NAMES.get(oid) or NAMES.get(oid)
+    if base is None:
+        return None
+    try:
+        typmod = int(typmod) if typmod is not None else -1
+    except (TypeError, ValueError):
+        typmod = -1
+    if typmod < 0:
+        return base
+    if oid in (VARCHAR, BPCHAR):
+        return f"{base}({typmod - 4})" if typmod >= 4 else base
+    if oid == NUMERIC and typmod >= 4:
+        value = typmod - 4
+        return f"numeric({(value >> 16) & 0xFFFF},{value & 0xFFFF})"
+    if oid in (TIME, TIMESTAMP, TIMESTAMPTZ):
+        return base.replace(" ", f"({typmod}) ", 1)
+    return base
+
+
+def parse_bool_text(text: str) -> bool | None:
+    """PG bool 输入文本（``t``/``true``/``1``/``yes``/``on`` 等）→ bool；认不出回 None。"""
+    lowered = str(text).strip().lower()
+    if lowered in _TRUE:
+        return True
+    if lowered in _FALSE:
+        return False
+    return None
 
 
 # ---------------------------------------------------------------- 声明类型

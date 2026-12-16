@@ -648,7 +648,6 @@ class PgUnsupportedSurfaceGap(_PgParityBase):
         schema = self.new_schema()
         unsupported = (
             f"insert into {schema}.t values (2) returning id",
-            "select 1::text",
             f"truncate table {schema}.t",
             "listen parity_channel",
         )

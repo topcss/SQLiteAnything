@@ -5,13 +5,14 @@
 - **切分**：一次 ``Q`` 可以带多条语句，按分号切，但字符串、标识符、``$$`` 引号、
   注释里的分号不切；
 - **改写**：``$1..$n`` → ``?``（字符串里的 ``$`` 不动）、去掉 ``pg_catalog.`` /
-  ``public.`` 前缀、把 PG 特有的零参函数与关键字换成字面量；
+  ``public.`` 前缀、把 ``expr::type`` 转成 ``CAST(expr AS type)`` / 字面量、
+  把 PG 特有的零参函数与关键字换成字面量；
 - **执行**：一条客户端连接一个 ``sqlite3`` 连接（``isolation_level=None``），
   ``BEGIN``/``COMMIT``/``ROLLBACK`` 映射到 SQLite 事务；读写状态机维护
   ReadyForQuery 的 ``I``/``T``/``E``；
 - **报错**：SQLite 的英文错误翻译成带 SQLSTATE 的 :class:`PgError`（中文消息）。
 
-不支持的能力（``COPY``、``LISTEN/NOTIFY``、``RETURNING``、``::`` 转换、``TRUNCATE``
+不支持的能力（``COPY``、``LISTEN/NOTIFY``、``RETURNING``、``TRUNCATE``
 等）一律抛显式错误，绝不静默成功；清单见 ``docs/pgwire.md`` 第 5 节。
 """
 from __future__ import annotations
@@ -22,7 +23,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 
-from . import types
+from . import catalog, types
 from .wire import SERVER_VERSION, SERVER_VERSION_NUM, VERSION_TEXT
 
 __all__ = [
@@ -842,8 +843,8 @@ def rewrite_sql(sql: str, param_count: int | None = None,
             continue
         if sql.startswith("::", index):
             raise PgError(FEATURE_NOT_SUPPORTED,
-                          "不支持 PostgreSQL 的 :: 类型转换，请改用 CAST(表达式 AS 类型)",
-                          hint="例如把 id::text 写成 CAST(id AS TEXT)")
+                          "无法改写该 :: 类型转换（表达式位置不受支持），请改用 CAST(表达式 AS 类型）",
+                          hint="例如把 (a + b)::text 写成 CAST(a + b AS TEXT)")
         if char == "$":
             end = _dollar_quote_end(sql, index)
             if end is not None:
@@ -914,14 +915,337 @@ _SQLITE_CAST_TYPES = {
     types.NUMERIC: "NUMERIC",
 }
 
+_TYPE_IDENT = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"]+")'
+#: 匹配 ``::`` 后面的类型名（可带 ``pg_catalog.`` 前缀、多词类型、修饰、``[]``）
+_TYPE_RE = re.compile(
+    r"(?is)\s*(?:%(ident)s\s*\.\s*)?"
+    r"(?P<name>"
+    r"double\s+precision|character\s+varying|char\s+varying|bit\s+varying|"
+    r"(?:timestamp|time)(?:\s*\([^()]*\))?\s+(?:with|without)\s+time\s+zone|"
+    r"%(ident)s"
+    r")(?:\s*\([^()]*\))?(?:\s*\[\s*\d*\s*\])*" % {"ident": _TYPE_IDENT})
+
+#: 后面紧跟 ``(`` 但不是函数名的 SQL 关键字
+_NOT_FUNC_WORDS = {
+    "select", "from", "where", "and", "or", "not", "in", "exists",
+    "values", "on", "as", "case", "when", "then", "else", "end",
+    "union", "intersect", "except", "order", "group", "by", "having",
+    "limit", "offset", "join", "using", "set", "returning", "is",
+    "distinct", "all", "any", "some", "between", "like", "ilike",
+    "into", "update", "insert", "delete", "with", "over", "partition",
+    "filter", "within",
+}
+
+
+def _strip_type_schema(decl: str) -> str:
+    """去掉类型声明前的 schema 限定（``pg_catalog.text`` → ``text``）。"""
+    return re.sub(r'(?is)^\s*"?[A-Za-z_][A-Za-z0-9_$]*"?\s*\.\s*', '',
+                  str(decl).strip())
+
+
+def _cast_tokens(sql: str) -> list[tuple[str, str, int, int]]:
+    """切 token（跳过空白/注释）：``(kind, text, start, end)``。"""
+    tokens: list[tuple[str, str, int, int]] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char.isspace():
+            index += 1
+            continue
+        if char == "'":
+            end = _single_quote_end(sql, index)
+            tokens.append(("lit", sql[index:end], index, end))
+            index = end
+            continue
+        if char == '"':
+            end = _double_quote_end(sql, index)
+            tokens.append(("qident", sql[index:end], index, end))
+            index = end
+            continue
+        if sql.startswith("--", index):
+            end = sql.find("\n", index)
+            index = length if end < 0 else end + 1
+            continue
+        if sql.startswith("/*", index):
+            depth = 1
+            end = index + 2
+            while end < length and depth:
+                if sql.startswith("/*", end):
+                    depth += 1
+                    end += 2
+                elif sql.startswith("*/", end):
+                    depth -= 1
+                    end += 2
+                else:
+                    end += 1
+            index = end
+            continue
+        if char == "$":
+            end = _dollar_quote_end(sql, index)
+            if end is not None:
+                tokens.append(("lit", sql[index:end], index, end))
+                index = end
+                continue
+            digit_end = index + 1
+            while digit_end < length and sql[digit_end].isdigit():
+                digit_end += 1
+            if digit_end > index + 1:
+                tokens.append(("param", sql[index:digit_end], index, digit_end))
+                index = digit_end
+            else:
+                tokens.append(("op", char, index, index + 1))
+                index += 1
+            continue
+        if sql.startswith("::", index):
+            tokens.append(("cast", "::", index, index + 2))
+            index += 2
+            continue
+        if char.isdigit() or (char == "." and index + 1 < length
+                              and sql[index + 1].isdigit()):
+            end = index + 1
+            while end < length and (sql[end].isdigit() or sql[end] == "."):
+                end += 1
+            if end < length and sql[end] in "eE":
+                probe = end + 1
+                if probe < length and sql[probe] in "+-":
+                    probe += 1
+                if probe < length and sql[probe].isdigit():
+                    end = probe
+                    while end < length and sql[end].isdigit():
+                        end += 1
+            tokens.append(("num", sql[index:end], index, end))
+            index = end
+            continue
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < length and (sql[end].isalnum() or sql[end] in "_$"):
+                end += 1
+            tokens.append(("word", sql[index:end], index, end))
+            index = end
+            continue
+        if char in "(),.[]":
+            tokens.append(("punct", char, index, index + 1))
+        else:
+            tokens.append(("op", char, index, index + 1))
+        index += 1
+    return tokens
+
+
+def _primary_start(tokens: list[tuple[str, str, int, int]],
+                   index: int) -> int | None:
+    """以 ``tokens[index]`` 结尾的主表达式的起始 token 下标；认不出回 None。"""
+    if index < 0:
+        return None
+    kind, text, _start, _end = tokens[index]
+    if kind in ("lit", "num", "param"):
+        return index
+    if kind in ("word", "qident"):
+        start = index
+        while (start >= 2 and tokens[start - 1][1] == "."
+               and tokens[start - 2][0] in ("word", "qident")):
+            start -= 2
+        return start
+    if kind == "punct" and text == ")":
+        depth = 0
+        open_index = -1
+        for cursor in range(index, -1, -1):
+            tkind, ttext, _s, _e = tokens[cursor]
+            if tkind == "punct" and ttext == ")":
+                depth += 1
+            elif tkind == "punct" and ttext == "(":
+                depth -= 1
+                if depth == 0:
+                    open_index = cursor
+                    break
+        if open_index < 0:
+            return None
+        if open_index >= 1:
+            prev_kind, prev_text, _s, _e = tokens[open_index - 1]
+            if (prev_kind == "qident"
+                    or (prev_kind == "word"
+                        and prev_text.lower() not in _NOT_FUNC_WORDS)):
+                return _primary_start(tokens, open_index - 1)
+        return open_index
+    if kind == "punct" and text == "]":
+        depth = 0
+        open_index = -1
+        for cursor in range(index, -1, -1):
+            tkind, ttext, _s, _e = tokens[cursor]
+            if tkind == "punct" and ttext == "]":
+                depth += 1
+            elif tkind == "punct" and ttext == "[":
+                depth -= 1
+                if depth == 0:
+                    open_index = cursor
+                    break
+        if open_index <= 0:
+            return None
+        return _primary_start(tokens, open_index - 1)
+    return None
+
+
+def _string_literal_value(text: str) -> str | None:
+    """整串就是一个单引号字面量时返回解转义后的文本，否则 None。"""
+    if text.startswith("'") and _single_quote_end(text, 0) == len(text):
+        return text[1:-1].replace("''", "'")
+    return None
+
+
+def _literal_cast(operand: str, oid: int) -> str | None:
+    """字面量的 ``::type`` 折叠成 SQL 字面量；非字面量/不适用回 None。
+
+    整数/布尔的非法文本按 PG 语义报 ``22P02``；``true::text`` → ``'true'``
+    （SQLite 的 CAST 会把布尔值变成 ``1``）。
+    """
+    text = operand.strip()
+    lower = text.lower()
+    if lower == "null":
+        return "NULL"
+    string_value = _string_literal_value(text)
+    if oid in (types.INT2, types.INT4, types.INT8, types.OID):
+        if string_value is None:
+            return None
+        try:
+            value = int(string_value.strip())
+        except ValueError:
+            raise PgError(INVALID_TEXT_REPRESENTATION,
+                          f"无效的整数输入语法：{string_value!r}") from None
+        return str(value)
+    if oid == types.BOOL:
+        if string_value is not None:
+            parsed = types.parse_bool_text(string_value)
+            if parsed is None:
+                raise PgError(INVALID_TEXT_REPRESENTATION,
+                              f"无效的布尔输入语法：{string_value!r}")
+            return "TRUE" if parsed else "FALSE"
+        if lower in ("true", "false"):
+            return "TRUE" if lower == "true" else "FALSE"
+        return None
+    if oid in (types.TEXT, types.VARCHAR, types.BPCHAR, types.NAME):
+        if lower in ("true", "false"):
+            return _sql_literal(lower)
+    return None
+
+
+def _cast_replacement(operand: str, decl: str) -> str:
+    """把一个 ``operand::decl`` 改写成 SQLite 能执行的表达式。"""
+    decl = _strip_type_schema(decl)
+    head = _decl_head(decl).lower()
+    if head in ("regclass", "regtype"):
+        # dbx 用 'pg_catalog.pg_class'::regclass 做 classid 比较：按文本/值原样保留，
+        # 不做 OID 解析（最小兼容，见 docs/pgwire.md 第 5.2 节）
+        return operand
+    oid = types.decl_to_type(decl)[0]
+    literal = _literal_cast(operand, oid)
+    if literal is not None:
+        return literal
+    if oid == types.BOOL:
+        return f"__pgwire_bool({operand})"
+    target = _SQLITE_CAST_TYPES.get(oid, "TEXT")
+    return f"CAST({operand} AS {target})"
+
+
+def _translate_one_cast(sql: str) -> str | None:
+    """把最左边一个可解析的 ``expr::type`` 改写成等价表达式；没有 ``::`` 回 None。"""
+    tokens = _cast_tokens(sql)
+    for index, (kind, _text, _start, end) in enumerate(tokens):
+        if kind != "cast":
+            continue
+        operand_index = index - 1
+        start_index = _primary_start(tokens, operand_index)
+        if start_index is None:
+            continue
+        type_match = _TYPE_RE.match(sql, end)
+        if type_match is None:
+            continue
+        start = tokens[start_index][2]
+        operand = sql[start:tokens[operand_index][3]]
+        decl = sql[end:type_match.end()].strip()
+        replacement = _cast_replacement(operand, decl)
+        return sql[:start] + replacement + sql[type_match.end():]
+    return None
+
+
+def _translate_casts(sql: str) -> str:
+    """迭代改写所有 ``::``（链式 casts 一次改一层，最多 64 层）。"""
+    for _ in range(64):
+        translated = _translate_one_cast(sql)
+        if translated is None:
+            return sql
+        sql = translated
+    raise PgError(FEATURE_NOT_SUPPORTED, "类型转换嵌套过深，无法改写")
+
+
+def _strip_casts_in_expr(text: str) -> str:
+    """去掉表达式里的 ``::type`` 后缀（仅类型推断用，字符串里的 ``::`` 不动）。"""
+    tokens = _cast_tokens(text)
+    pieces: list[str] = []
+    last = 0
+    for kind, _tok, start, end in tokens:
+        if kind != "cast" or start < last:
+            continue
+        type_match = _TYPE_RE.match(text, end)
+        if type_match is None:
+            continue
+        pieces.append(text[last:start])
+        last = type_match.end()
+    if last == 0:
+        return text
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
+def _split_trailing_cast(text: str) -> tuple[str, str] | None:
+    """把 ``expr::type`` 拆成 (expr, 类型声明)；后缀不是完整类型回 None。"""
+    clean = text.strip()
+    index = 0
+    length = len(clean)
+    depth = 0
+    last = -1
+    while index < length:
+        char = clean[index]
+        if char == "'":
+            index = _single_quote_end(clean, index)
+            continue
+        if char == '"':
+            index = _double_quote_end(clean, index)
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0 and clean.startswith("::", index):
+            last = index
+            index += 2
+            continue
+        index += 1
+    if last < 0:
+        return None
+    expr = clean[:last].strip()
+    decl = clean[last + 2:].strip()
+    if not expr or not decl or _TYPE_RE.fullmatch(decl) is None:
+        return None
+    return expr, decl
+
 
 def normalize_casts(sql: str) -> str:
-    """把 ``CAST(expr AS PG类型)`` 的类型换成等价的 SQLite 存储类。
+    """把 ``expr::type`` 与 ``CAST(expr AS PG类型)`` 换成等价的 SQLite 表达式。
 
-    只改 CAST 的目标类型，表达式本身递归处理；字符串/注释/``$$`` 里的内容不动。
-    PG 的 ``date/time/timestamp/json/uuid/varchar`` 都按 TEXT 存，避免 SQLite
-    NUMERIC 亲和性把日期串截成数字。
+    - ``expr::type`` 先改写成 ``CAST(expr AS type)``（字面量折叠成字面量）；
+      支持 int/int4/int8/bigint/text/varchar/numeric/bool/timestamp/regclass 等，
+      ``::regclass`` 按最小兼容保留原值；
+    - 只改 CAST 的目标类型，表达式本身递归处理；字符串/注释/``$$`` 里的内容不动。
+    - PG 的 ``date/time/timestamp/json/uuid/varchar`` 都按 TEXT 存，避免 SQLite
+      NUMERIC 亲和性把日期串截成数字；``bool`` 走 ``__pgwire_bool()`` 以接受
+      ``'t'``/``'true'`` 文本。
     """
+    if "::" in sql:
+        sql = _translate_casts(sql)
     out: list[str] = []
     index = 0
     length = len(sql)
@@ -974,12 +1298,16 @@ def normalize_casts(sql: str) -> str:
                     inner = sql[open_index + 1:parsed[1] - 1]
                     as_index = _find_top_keyword(inner, "as")
                     if as_index >= 0:
-                        expr_src = inner[:as_index]
-                        decl = inner[as_index + 2:].strip()
+                        expr_src = inner[:as_index].strip()
+                        decl = _strip_type_schema(inner[as_index + 2:])
                         oid = types.decl_to_type(decl)[0]
-                        target = _SQLITE_CAST_TYPES.get(oid, "TEXT")
-                        out.append(
-                            f"CAST({normalize_casts(expr_src)} AS {target})")
+                        if oid == types.BOOL:
+                            out.append(
+                                f"__pgwire_bool({normalize_casts(expr_src)})")
+                        else:
+                            target = _SQLITE_CAST_TYPES.get(oid, "TEXT")
+                            out.append(
+                                f"CAST({normalize_casts(expr_src)} AS {target})")
                         index = parsed[1]
                         continue
         out.append(char)
@@ -1092,9 +1420,19 @@ def _param_oid_from_context(sql: str, start: int, end: int,
     cast_match = re.match(
         r"(?is)\s+as\s+([A-Za-z_][A-Za-z0-9_ ]*?(?:\([^()]*\))?)\s*\)", after)
     if cast_match is not None:
-        oid = types.decl_to_type(cast_match.group(1).strip())[0]
+        oid = types.decl_to_type(_strip_type_schema(cast_match.group(1)))[0]
         if oid:
             return oid
+
+    # $1::int / $1::pg_catalog.text（在 rewrite/normalize 之前推断）
+    tail = after.lstrip()
+    if tail.startswith("::"):
+        cast_type = _TYPE_RE.match(tail, 2)
+        if cast_type is not None:
+            decl = _strip_type_schema(tail[2:cast_type.end()])
+            oid = types.decl_to_type(decl)[0]
+            if oid:
+                return oid
 
     # LIMIT $1 / OFFSET $1
     if re.search(r"(?is)\b(?:limit|offset|fetch\s+first)\s*$", before):
@@ -1518,6 +1856,19 @@ def _schema(conn: sqlite3.Connection, tables: list[str]):
         if "." in table:
             # public.t 在 SQLite 里就是 t；自定义模式则是整名 s.t
             candidates.append(table.split(".")[-1])
+        # pg_catalog 虚拟表：列类型从 catalog.TABLE_COLUMNS 取（SQLite 视图的
+        # PRAGMA table_info 报不出精确的 OID/typlen）
+        catalog_rows = None
+        for candidate in candidates:
+            catalog_rows = catalog.table_columns(candidate)
+            if catalog_rows is not None:
+                break
+        if catalog_rows is not None:
+            columns = [(name, info) for name, info in catalog_rows]
+            for name, info in columns:
+                flat.setdefault(name.lower(), info)
+            ordered.append((table.split(".")[-1], columns))
+            continue
         rows = None
         for candidate in candidates:
             try:
@@ -1529,7 +1880,7 @@ def _schema(conn: sqlite3.Connection, tables: list[str]):
                 break
         if not rows:
             continue
-        columns: list[tuple[str, tuple[int, int, int]]] = []
+        columns = []
         for row in rows:
             name = str(row[1])
             info = types.decl_to_type(str(row[2] or ""))
@@ -1623,6 +1974,16 @@ def _infer_type(expr: str, flat: dict[str, tuple[int, int, int]],
     probe = _replace_params(text, param_oids)
     probe_lower = probe.lower()
 
+    # 末尾的 ``expr::type``：返回目标类型（含 varchar/numeric 的 typmod）
+    trailing_cast = _split_trailing_cast(text)
+    if trailing_cast is not None:
+        return types.decl_to_type(_strip_type_schema(trailing_cast[1]))
+
+    if "::" in text:
+        cleaned = _strip_casts_in_expr(text)
+        if cleaned != text:
+            return _infer_type(cleaned, flat, param_oids, value_hint)
+
     param = re.fullmatch(r"\$(\d+)", text)
     if param is not None:
         position = int(param.group(1))
@@ -1640,7 +2001,8 @@ def _infer_type(expr: str, flat: dict[str, tuple[int, int, int]],
             inner_text = text[open_index + 1:parsed[1] - 1]
             as_index = _find_top_keyword(inner_text, "as")
             if as_index >= 0:
-                return types.decl_to_type(inner_text[as_index + 2:].strip())
+                return types.decl_to_type(
+                    _strip_type_schema(inner_text[as_index + 2:]))
 
     if lower == "null":
         return types.TEXT, -1, -1
@@ -1679,6 +2041,9 @@ def _infer_type(expr: str, flat: dict[str, tuple[int, int, int]],
         if column in flat:
             return flat[column]
         return types.TEXT, -1, -1
+
+    if re.match(r"(?is)^(?:not|exists)\b", probe.strip()):
+        return types.BOOL, types.size_of(types.BOOL), -1
 
     if "->>" in text or "@>" in text or "<@" in text or "json_extract" in lower:
         return types.TEXT, -1, -1
@@ -1736,7 +2101,17 @@ def _function_type(name: str, args: list[str],
         return types.JSONB, -1, -1
     if name.startswith("json"):
         return types.TEXT, -1, -1
-    if name == "format_type":
+    if name in ("pg_table_is_visible", "has_schema_privilege",
+                "has_table_privilege", "has_database_privilege",
+                "has_sequence_privilege", "has_column_privilege",
+                "pg_has_role"):
+        return types.BOOL, types.size_of(types.BOOL), -1
+    if name in ("pg_total_relation_size", "pg_relation_size",
+                "pg_database_size", "pg_table_size"):
+        return big
+    if name in ("format_type", "current_schemas", "pg_encoding_to_char",
+                "obj_description", "col_description", "shobj_description",
+                "pg_get_expr"):
         return text
     if name in ("version", "current_database", "current_schema", "current_user",
                 "session_user", "current_role", "current_setting", "set_config",
@@ -1760,6 +2135,14 @@ def _select_label(expr: str) -> str:
     while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
         text = text[1:-1].strip()
     lower = text.lower()
+    trailing_cast = _split_trailing_cast(text)
+    if trailing_cast is not None:
+        decl = _strip_type_schema(trailing_cast[1])
+        head = _decl_head(decl).split(".")[-1]
+        if head in ("regclass", "regtype"):
+            return head
+        name = types.name_of(types.decl_to_type(decl)[0])
+        return head if name.startswith("unknown") else name
     if re.fullmatch(r"\$(\d+)", text):
         return "?column?"
     open_index = text.find("(")
@@ -2034,6 +2417,8 @@ class Session:
         if options:
             for key, value in options.items():
                 self.settings[key.strip().lower()] = value
+        # pg_catalog 虚拟表（TEMP 视图）与目录函数按连接注册
+        catalog.init_session(conn, self)
 
     # ------------------------------------------------------------ 生命周期
 
