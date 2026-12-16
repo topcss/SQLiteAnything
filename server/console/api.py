@@ -5,6 +5,7 @@
 - ``/api/services``、``/api/projects``、``/api/settings``：设置页的服务/项目/全局配置；
 - ``/api/s3/*``：对象存储控制台（桶、对象、上传、下载、删除）；
 - ``/api/nacos/*``：注册配置控制台（服务、实例、配置、历史、命名空间）；
+- ``/api/ldap/*``：LDAP 只读条目浏览（概览、条目列表）；
 - ``/api/<middleware>/demo``：各中间件的示例数据写入/清理（POST / DELETE）；
 - ``/api/completeness``：读取 ``docs/completeness.json`` 的能力登记。
 
@@ -25,6 +26,7 @@ from ..s3.http import HttpError, HttpResponse, Request
 from ..supervisor import CONSOLE_NAMES, DATA_FILES, SERVICE_SPECS
 from . import es as es_api
 from . import kafka as kafka_api
+from . import ldap as ldap_api
 from . import mongo as mongo_api
 from . import mqtt as mqtt_api
 from . import mysql as mysql_api
@@ -49,6 +51,7 @@ MIDDLEWARE = tuple((spec["name"], spec["label"], spec["kind"])
 _SERVICE_ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/s3/", "s3"),
     ("/api/nacos", "nacos"),
+    ("/api/ldap", "ldap"),
     ("/api/redis", "redis"),
     ("/api/mongo", "mongo"),
     ("/api/es", "es"),
@@ -132,6 +135,8 @@ def dispatch(middleware, request: Request) -> HttpResponse:
             return s3_api.handle(middleware, request)
         if path.startswith("/api/nacos"):
             return nacos_api.handle(middleware, request)
+        if path.startswith("/api/ldap"):
+            return ldap_api.handle(middleware, request)
         if path.startswith("/api/redis"):
             return redis_api.handle(middleware, request)
         if path.startswith("/api/mongo"):

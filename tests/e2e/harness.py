@@ -279,6 +279,20 @@ def _probe_vector(port: int) -> None:
         raise OSError(f"Qdrant 探活失败，HTTP {status}: {body[:200]!r}")
 
 
+def _probe_ldap(port: int) -> None:
+    """LDAP 探活：匿名 simple bind（version 3），期望 BindResponse resultCode=0。"""
+    # 30 0c 02 01 01 60 07 02 01 03 04 00 80 00
+    request = b"\x30\x0c\x02\x01\x01\x60\x07\x02\x01\x03\x04\x00\x80\x00"
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+        sock.settimeout(2.0)
+        sock.sendall(request)
+        data = sock.recv(256)
+    if not data or data[0] != 0x30:
+        raise OSError(f"LDAP 探活失败：收到 {data!r}")
+    if b"\x61" not in data or b"\x0a\x01\x00" not in data:
+        raise OSError(f"LDAP BindResponse 不是 success：{data!r}")
+
+
 def _probe_mqtt(port: int) -> None:
     """MQTT 探活：发 CONNECT，收到 CONNACK（``0x20``）即就绪。"""
     client_id = b"parity-probe"
@@ -306,6 +320,7 @@ _PROBES = {
     "mysql80": _probe_mysql,
     "vector": _probe_vector,
     "mqtt": _probe_mqtt,
+    "ldap": _probe_ldap,
 }
 
 

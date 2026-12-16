@@ -69,5 +69,6 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 | PostgreSQL | [pgwire.md](pgwire.md) | `tests/realenv/test_pgwire.py`（32） |
 | Qdrant | [vector.md](vector.md) | `tests/realenv/test_vector.py`（25） |
 | MQTT | [mqtt.md](mqtt.md) | `tests/realenv/test_mqtt.py`（23） |
+| LDAP | [ldap.md](ldap.md) | `tests/realenv/test_ldap.py`（17，sim 实测；real 容器待起） |
 
 方法说明见 [method.md](method.md)，总结与已知边界见 [SUMMARY.md](SUMMARY.md)。

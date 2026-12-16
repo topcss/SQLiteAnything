@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-16",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -527,6 +527,75 @@
         "加密配置",
         "导入导出",
         "推送轨迹"
+      ]
+    },
+    {
+      "name": "ldap",
+      "label": "LDAP",
+      "status": "partial",
+      "summary": "LDAP v3 子集：手写 BER/分帧、Bind/Search/Add/Modify/ModifyDN/Delete/Compare、SQLite 条目表；无 schema/SASL/StartTLS/扩展操作。",
+      "tests": 143,
+      "parity": 17,
+      "capabilities": [
+        {
+          "name": "BER 编解码与 TCP 分帧",
+          "status": "full",
+          "note": "定长 BER、短/长格式长度（>127）、TCP 分包粘包、controls 只解析"
+        },
+        {
+          "name": "Bind",
+          "status": "full",
+          "note": "simple v3：匿名、admin DN（大小写不敏感）+ 密码；SASL 回 7；version≠3 回 2"
+        },
+        {
+          "name": "Search",
+          "status": "full",
+          "note": "root DSE、base/one/sub 三 scope、and/or/not/equality/present/substrings/ge/le、属性选择 */1.1/列表、sizeLimit、typesOnly"
+        },
+        {
+          "name": "写操作",
+          "status": "full",
+          "note": "Add/Del/Modify（add/delete/replace）/ModifyDN（newrdn/deleteoldrdn/newSuperior，含子树）/Compare/Abandon/Unbind"
+        },
+        {
+          "name": "DN 与鉴权",
+          "status": "full",
+          "note": "DN 大小写不敏感、转义与父 DN 推导；配置 admin_password 后写操作需 admin bind（否则 50）"
+        },
+        {
+          "name": "控制台只读浏览",
+          "status": "full",
+          "note": "GET /api/ldap/overview、/api/ldap/entries；ui/ldap 只读条目页"
+        },
+        {
+          "name": "schema 校验",
+          "status": "none",
+          "note": "只要求 Add 时 objectClass 非空；不校验对象类/属性定义"
+        },
+        {
+          "name": "SASL / StartTLS / WhoAmI / 扩展操作",
+          "status": "none",
+          "note": "SASL 回 7 authMethodNotSupported；ExtendedRequest 统一回 53 unwillingToPerform"
+        },
+        {
+          "name": "controls / 分页 / 排序 / approx·extensibleMatch",
+          "status": "none",
+          "note": "controls 只解析不解释；approxMatch/extensibleMatch 回 53；无分页/排序扩展"
+        },
+        {
+          "name": "TLS / 复制 / 集群 /  referrals",
+          "status": "none",
+          "note": "纯 TCP 单进程单文件"
+        }
+      ],
+      "gaps": [
+        "schema 校验",
+        "SASL 认证",
+        "StartTLS / WhoAmI / 其它 ExtendedRequest",
+        "controls 语义（含分页/排序/VLV）",
+        "approxMatch / extensibleMatch 过滤器",
+        "TLS / 复制 / 集群 / referral",
+        "子树搜索为前缀 SQL + 内存全量匹配（无索引/游标分页）"
       ]
     },
     {
