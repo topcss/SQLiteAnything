@@ -163,6 +163,34 @@ class PahoE2E(SingleServeCase):
         self.assert_alive()
         self.assert_conn_delta(1)
 
+    def test_c02_paho_qos2_pubsub(self):
+        """C02 paho 完成 QoS 2 四步握手：SUBACK 授予 2，发布/接收均为 qos=2。"""
+        received: list[tuple[str, bytes, int]] = []
+        granted: list[int] = []
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="e2e-paho-q2")
+        client.on_message = lambda c, u, m: received.append((m.topic, m.payload, m.qos))
+        client.on_subscribe = lambda c, u, mid, codes, props=None: granted.extend(
+            getattr(code, "value", code) for code in codes)
+        client.connect("127.0.0.1", self.port, keepalive=30)
+        client.loop_start()
+        try:
+            code, _ = client.subscribe("e2e/qos2/#", qos=2)
+            self.assertEqual(code, mqtt.MQTT_ERR_SUCCESS)
+            poll_until(lambda: granted, timeout=8,
+                       message="paho 没收到 SUBACK\n" + self.serve.diagnostics())
+            client.publish("e2e/qos2/demo", "恰好一次", qos=2).wait_for_publish(8)
+            poll_until(lambda: received, timeout=8,
+                       message="paho 没收到 QoS 2 消息\n" + self.serve.diagnostics())
+        finally:
+            client.loop_stop()
+            client.disconnect()
+        self.assertEqual(granted, [2])
+        self.assertEqual(received[0][0], "e2e/qos2/demo")
+        self.assertEqual(received[0][1], "恰好一次".encode())
+        self.assertEqual(received[0][2], 2)
+        self.assert_alive()
+        self.assert_conn_delta(1)
+
 
 class RawE2E(SingleServeCase):
     """原始报文：通配符、retained、持久会话、will、重启持久化。"""

@@ -346,8 +346,8 @@
       "name": "mqtt",
       "label": "MQTT",
       "status": "full",
-      "summary": "MQTT 3.1.1 broker、会话/订阅/QoS 0-1/retained；单文件 SQLite。",
-      "tests": 78,
+      "summary": "MQTT 3.1.1 broker、会话/订阅/QoS 0-2/retained；单文件 SQLite。",
+      "tests": 99,
       "parity": 23,
       "capabilities": [
         {
@@ -358,7 +358,7 @@
         {
           "name": "发布/订阅",
           "status": "full",
-          "note": "QoS 0/1、通配符订阅"
+          "note": "QoS 0/1/2、通配符订阅"
         },
         {
           "name": "retained 消息",
@@ -372,7 +372,7 @@
         }
       ],
       "gaps": [
-        "QoS 2",
+        "QoS 2 持久化重传（inflight 只在内存）",
         "TLS/鉴权",
         "集群/桥接",
         "遗嘱消息高级语义"

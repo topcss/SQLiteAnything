@@ -21,7 +21,7 @@
 | MySQL 5.7 | partial | 56 | 21 | 5.7 native 认证、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
 | MySQL 8.0 | partial | 56 | 21 | 8.0 caching_sha2、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
 | Qdrant (vector) | full | 66 | 25 | collection/点/相似检索；无 HNSW/分片 |
-| MQTT | full | 78 | 23 | MQTT 3.1.1；无 QoS2/TLS/集群 |
+| MQTT | full | 99 | 23 | MQTT 3.1.1；QoS 0-2；无 TLS/集群 |
 | S3 / MinIO | full | 477 | 38 | 25 操作；无多版本/真实 ACL/生命周期 |
 | Kafka | full | 173 | 24 | 21 API；单 broker，无事务/多副本/SASL |
 | Nacos | partial | 56 | 20 | 注册+配置 v1 HTTP；**无 gRPC/集群/鉴权** |

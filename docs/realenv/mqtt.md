@@ -14,7 +14,7 @@
 （互通性）。所有用例使用唯一主题前缀 `parity-mqtt/<uuid>/...` 与唯一 client id，
 `tearDown` 清空自己写入的 retained、并用 clean=1 连接清掉持久会话；不碰别人的 topic。
 
-## 结果（2026-12-06）
+## 结果（2026-12-06，QoS 2 实现前；最新 sim 结果见下方「QoS 2 对齐」）
 
 | 命令 | 结果 |
 | --- | --- |
@@ -56,14 +56,24 @@ QoS 0/1 双向收发与 PUBACK 回显、`+`/`#` 通配符（含 `#` 匹配父层
 | `tests/mqtt/test_session.py` | 顶号 will 拆成两条：clean=0→clean=0 不发、clean=0→clean=1 发 |
 | `tests/e2e/test_mqtt.py` | 未改（原有断言与新行为不冲突） |
 
+## QoS 2 对齐（2026-12-16 增补）
+
+模拟层已实现 QoS 2 完整四步握手，原 `test_d05_qos2_documented_gap` 改为
+`test_d05_qos2_four_step_handshake`，双向验证：SUBACK 授予 2、PUBREC/PUBREL/PUBCOMP、
+重复 PUBLISH 只重发 PUBREC 不重复投递、出站派发后由订阅者完成 PUBREC→PUBREL→PUBCOMP。
+持久化边界仍为 documented gap：inflight 只在内存，不跨重启/重连重传（与 QoS 1 一致）。
+
+| 目标 | 命令 | 结果 |
+| --- | --- | --- |
+| sim | `SQLITEANY_E2E_TARGET=sim python -m unittest tests.realenv.test_mqtt -v` | Ran 23 / **OK**（20.1s，2026-12-16） |
+| real | 同上 `TARGET=real`（127.0.0.1:11883） | 本次本机 Docker 未启动，未跑；待有环境复测 |
+
 ## Documented gap（真实可用、模拟层明确不支持）
 
 | 能力 | 真实 Mosquitto | 模拟层（明确缺口） | 用例 |
 | --- | --- | --- | --- |
-| QoS 2 订阅 | SUBACK 授予 `2` | 降级为 `1`，SUBACK 返回 1 | `test_d05_qos2_documented_gap` |
-| QoS 2 发布 | 回 PUBREC（完整四步握手） | 记 WARN 并**断开连接** | `test_d05_qos2_documented_gap` |
 | 离线队列 | clean=0 会话离线期间的 QoS 1 消息排队，重连补发 | 只恢复订阅，不排队 | `test_s09_offline_queue_documented_gap` |
-| QoS 1 重传 | 持久会话重连后重传未确认消息，`DUP=1` | 只做内存跟踪，不重传 | `test_s10_qos1_redelivery_documented_gap` |
+| QoS 1/2 重传 | 持久会话重连后重传未确认消息（`DUP=1` / PUBREL） | 只做内存跟踪，不重传 | `test_s10_qos1_redelivery_documented_gap` |
 
 另有文档已列、本次未测的边界：TLS/WebSocket、MQTT 5、`$SYS` 指标、共享订阅、桥接/集群。
 `is_real` 分支的用例保证真实侧跑完整语义、模拟层侧断言其明确的缺口行为，两边都绿。

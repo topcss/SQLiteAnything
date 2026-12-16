@@ -25,6 +25,9 @@ CONNECT = 1
 CONNACK = 2
 PUBLISH = 3
 PUBACK = 4
+PUBREC = 5
+PUBREL = 6
+PUBCOMP = 7
 SUBSCRIBE = 8
 SUBACK = 9
 UNSUBSCRIBE = 10
@@ -133,6 +136,19 @@ def build_unsubscribe(packet_id: int, filters) -> bytes:
 
 def build_puback(packet_id: int) -> bytes:
     return packet(0x40, struct.pack(">H", packet_id))
+
+
+def build_pubrec(packet_id: int) -> bytes:
+    return packet(0x50, struct.pack(">H", packet_id))
+
+
+def build_pubrel(packet_id: int) -> bytes:
+    # PUBREL 固定头标志位必须是 0010（0x60 | 0x02）
+    return packet(0x62, struct.pack(">H", packet_id))
+
+
+def build_pubcomp(packet_id: int) -> bytes:
+    return packet(0x70, struct.pack(">H", packet_id))
 
 
 def recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -296,6 +312,38 @@ class RawMqttClient:
 
     def puback(self, packet_id: int) -> None:
         self.sendraw(build_puback(packet_id))
+
+    def pubrec(self, packet_id: int) -> None:
+        self.sendraw(build_pubrec(packet_id))
+
+    def pubrel(self, packet_id: int) -> None:
+        self.sendraw(build_pubrel(packet_id))
+
+    def pubcomp(self, packet_id: int) -> None:
+        self.sendraw(build_pubcomp(packet_id))
+
+    def _read_ack(self, kind: int, name: str, timeout: float | None = None) -> int:
+        first, body = self.read_packet(timeout)
+        if first >> 4 != kind:
+            raise AssertionError(f"期望 {name}，收到报文类型 {first >> 4}（{first:#x}）")
+        if len(body) != 2:
+            raise AssertionError(f"{name} 报文体应为 2 字节，实际 {len(body)}")
+        return int.from_bytes(body, "big")
+
+    def read_pubrec(self, timeout: float | None = None) -> int:
+        return self._read_ack(PUBREC, "PUBREC", timeout)
+
+    def read_pubrel(self, timeout: float | None = None) -> int:
+        first, body = self.read_packet(timeout)
+        if first != 0x62:
+            raise AssertionError(
+                f"期望 PUBREL（固定头 0x62），收到 {first:#x}")
+        if len(body) != 2:
+            raise AssertionError(f"PUBREL 报文体应为 2 字节，实际 {len(body)}")
+        return int.from_bytes(body, "big")
+
+    def read_pubcomp(self, timeout: float | None = None) -> int:
+        return self._read_ack(PUBCOMP, "PUBCOMP", timeout)
 
     def ping(self) -> None:
         self.sendraw(bytes([0xC0, 0x00]))

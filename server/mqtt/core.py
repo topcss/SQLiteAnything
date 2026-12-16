@@ -32,7 +32,8 @@ __all__ = ["MqttMiddleware", "MqttHandler", "find_live_broker"]
 CONNECT_TIMEOUT = 10.0
 #: 单个 MQTT 报文体的默认上限（可用 ``max_packet_bytes`` 配置覆盖）
 DEFAULT_MAX_PACKET_BYTES = 4 * 1024 * 1024
-#: 每个连接最多跟踪多少条「已发出、未收到 PUBACK」的 QoS 1 消息
+#: 每个连接最多跟踪多少条「已发出、未确认」的 QoS 1/2 消息
+#: （QoS 1 等 PUBACK；QoS 2 等 PUBREC / PUBCOMP，状态只在内存，断开即丢）
 MAX_PENDING_OUT = 1024
 
 #: 进程内「数据文件路径 → 运行中的 broker 实例」，供控制台发布消息时找到在线会话
@@ -85,7 +86,10 @@ class MqttHandler(Handler):
         self.superseded = False
         self.suppress_will = False
         self.reason = "连接结束"
-        self.pending: dict[int, tuple[str, int, int]] = {}
+        # packet id -> (topic, payload 字节数, qos, 状态)；状态：puback / pubrec / pubcomp
+        self.pending: dict[int, tuple[str, int, int, str]] = {}
+        #: 入站 QoS 2 已收到 PUBLISH、还没收到 PUBREL 的报文标识符（去重，内存态）
+        self.inbound_qos2: set[int] = set()
         self._pid = 0
         self._session_ready = False
 
@@ -121,10 +125,12 @@ class MqttHandler(Handler):
                 self.closed = True
                 return False
             if qos:
-                # 只做「未确认」跟踪用于诊断与 clean session 清理；不重传，见文档第 5 节
+                # 只做「未确认」跟踪用于去重/流程推进与 clean session 清理；不重传，
+                # 见文档第 5 节。超过 MAX_PENDING_OUT 时丢弃最旧的跟踪项（不重传）。
                 if len(self.pending) >= MAX_PENDING_OUT:
                     self.pending.pop(next(iter(self.pending)))
-                self.pending[packet_id] = (topic, len(payload), qos)
+                state = "pubrec" if qos == 2 else "puback"
+                self.pending[packet_id] = (topic, len(payload), qos, state)
         return True
 
     def _next_packet_id(self) -> int:
@@ -299,8 +305,16 @@ class MqttHandler(Handler):
                 raise ProtocolError("PUBACK 固定头标志位必须为 0")
             packet_id = packets.parse_packet_id(body, "PUBACK")
             with self._lock:
-                self.pending.pop(packet_id, None)
+                entry = self.pending.get(packet_id)
+                if entry is not None and entry[2] == 1:
+                    self.pending.pop(packet_id, None)
             return "ok"
+        if packet_type == packets.TYPE_PUBREC:
+            return self._handle_pubrec(flags, body)
+        if packet_type == packets.TYPE_PUBREL:
+            return self._handle_pubrel(flags, body)
+        if packet_type == packets.TYPE_PUBCOMP:
+            return self._handle_pubcomp(flags, body)
         if packet_type == packets.TYPE_SUBSCRIBE:
             return self._handle_subscribe(flags, body)
         if packet_type == packets.TYPE_UNSUBSCRIBE:
@@ -316,23 +330,13 @@ class MqttHandler(Handler):
             return "disconnect"
         if packet_type == packets.TYPE_CONNECT:
             raise ProtocolError("同一条连接不允许发送第二次 CONNECT")
-        if packet_type in (packets.TYPE_PUBREC, packets.TYPE_PUBREL,
-                           packets.TYPE_PUBCOMP):
-            log("WARN", f"[mqtt] {self.peer} 收到 "
-                        f"{packets.type_name(packet_type)}：QoS 2 流程不支持，断开连接")
-            return "close"
         raise ProtocolError(
             f"不支持的报文类型 {packet_type}（{packets.type_name(packet_type)}）")
 
     def _handle_publish(self, flags: int, body: bytes) -> str:
         info = packets.parse_publish(flags, body)
         if info["qos"] == 2:
-            # 规范里 QoS 2 有 PUBREC/PUBREL/PUBCOMP 四步；本实现明确不做，
-            # 不能假装收下（否则客户端以为投递成功），只能记日志并断开。
-            log("WARN", f"[mqtt] {self.peer} 发来 QoS 2 PUBLISH（topic="
-                        f"{info['topic']}），本实现不支持 QoS 2，断开连接")
-            self.reason = "收到不支持的 QoS 2 PUBLISH"
-            return "close"
+            return self._handle_publish_qos2(info)
         # PUBACK 在消息落库 + 推送完成后再发：客户端看到 PUBACK 就表示
         # broker 已经接受了这条消息（包括 retained 已写入）。
         delivered = self.mw.publish(info["topic"], info["payload"], info["qos"],
@@ -346,14 +350,87 @@ class MqttHandler(Handler):
                         f"→ {delivered} 个订阅者")
         return "ok"
 
+    def _handle_publish_qos2(self, info: dict) -> str:
+        """入站 QoS 2：采用规范 4.3.3 的 Method B（收到 PUBLISH 即投递 + 去重）。
+
+        在收到对应 PUBREL 之前，同 packet id 的重复 PUBLISH 只重发 PUBREC、
+        不再投递；收到 PUBREL 后清除去重记录并回 PUBCOMP，之后同 id 视为新消息。
+        """
+        packet_id = info["packet_id"]
+        with self._lock:
+            duplicate = packet_id in self.inbound_qos2
+            if not duplicate:
+                self.inbound_qos2.add(packet_id)
+        delivered = 0
+        if not duplicate:
+            delivered = self.mw.publish(info["topic"], info["payload"], 2,
+                                        info["retain"])
+        self.send(packets.pubrec(packet_id))
+        if self.mw.verbose:
+            log("INFO", f"[mqtt] {self.session.client_id if self.session else '-'} PUBLISH "
+                        f"{info['topic']} qos=2 retain={info['retain']} "
+                        f"dup={info['dup']} bytes={len(info['payload'])} "
+                        f"→ {delivered} 个订阅者"
+                        + ("（重复 PUBLISH，只重发 PUBREC）" if duplicate else ""))
+        return "ok"
+
+    def _handle_pubrec(self, flags: int, body: bytes) -> str:
+        """收到对端对我方 QoS 2 PUBLISH 的 PUBREC：记下已回 PUBREL 并发送 PUBREL。
+
+        未知 id 或重复 PUBREC 同样回 PUBREL（与 Mosquitto 一致）：
+        若之前已发送过 PUBREL，对端重复 PUBREC 时重发同 id 的 PUBREL。
+        """
+        if flags:
+            raise ProtocolError("PUBREC 固定头标志位必须为 0")
+        packet_id = packets.parse_packet_id(body, "PUBREC")
+        with self._lock:
+            entry = self.pending.get(packet_id)
+            unknown = entry is None
+            if entry is not None and entry[2] == 2 and entry[3] == "pubrec":
+                self.pending[packet_id] = (entry[0], entry[1], entry[2], "pubcomp")
+        if unknown:
+            log("WARN", f"[mqtt] {self.peer} 收到未知报文标识符的 PUBREC"
+                        f"（{packet_id}），仍按规范回 PUBREL")
+        self.send(packets.pubrel(packet_id))
+        return "ok"
+
+    def _handle_pubrel(self, flags: int, body: bytes) -> str:
+        """入站 QoS 2 的第三步：收到 PUBREL → 清去重记录 → 回 PUBCOMP。
+
+        重复或未知 id 的 PUBREL 也回 PUBCOMP（MQTT-4.3.3-2 无条件要求）。
+        """
+        if flags != 0x02:
+            raise ProtocolError("PUBREL 固定头标志位必须是 0010")
+        packet_id = packets.parse_packet_id(body, "PUBREL")
+        with self._lock:
+            known = packet_id in self.inbound_qos2
+            self.inbound_qos2.discard(packet_id)
+        self.send(packets.pubcomp(packet_id))
+        if self.mw.verbose:
+            log("INFO", f"[mqtt] {self.session.client_id if self.session else '-'} "
+                        f"PUBREL {packet_id}"
+                        + ("" if known else "（重复/未知，仍回 PUBCOMP）"))
+        return "ok"
+
+    def _handle_pubcomp(self, flags: int, body: bytes) -> str:
+        """出站 QoS 2 收尾：收到 PUBCOMP → 清 pending；重复/未知 id 忽略。"""
+        if flags:
+            raise ProtocolError("PUBCOMP 固定头标志位必须为 0")
+        packet_id = packets.parse_packet_id(body, "PUBCOMP")
+        with self._lock:
+            entry = self.pending.get(packet_id)
+            if entry is not None and entry[2] == 2:
+                self.pending.pop(packet_id, None)
+        return "ok"
+
     def _handle_subscribe(self, flags: int, body: bytes) -> str:
         if flags != 0x02:
             raise ProtocolError("SUBSCRIBE 固定头标志位必须是 0010")
         packet_id, items = packets.parse_subscribe(body)
         grants: list[tuple[str, int]] = []
         for topic_filter, requested in items:
-            # QoS 2 不实现：请求 2 时降级为 1，并在 SUBACK 里如实回 1
-            granted = 0 if requested == 0 else 1
+            # 如实授予请求的 QoS（0/1/2）
+            granted = requested
             self.mw.subscribe(self, topic_filter, granted)
             grants.append((topic_filter, granted))
         self.send(packets.suback(packet_id, [qos for _, qos in grants]))
@@ -419,7 +496,10 @@ class MqttHandler(Handler):
                     self.mw.engine.end_session(client_id, self.session.clean)
                 except Exception:  # noqa: BLE001 - 引擎已关或并发收尾
                     pass
+        # 不在这里抢 self._lock：如果有其它线程正卡在 sendall 上持有它，
+        # 先 close socket 才能把它唤醒（与原有收尾顺序一致）。
         self.pending.clear()
+        self.inbound_qos2.clear()
         try:
             super().close()
         except Exception:  # noqa: BLE001

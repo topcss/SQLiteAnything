@@ -100,7 +100,7 @@ def _overview(middleware) -> HttpResponse:
         "port": port,
         "bind": bind,
         "path": _path(middleware),
-        "qos": [0, 1],
+        "qos": [0, 1, 2],
     })
 
 
@@ -175,9 +175,9 @@ def _publish(middleware, request: Request) -> HttpResponse:
     try:
         qos = int(data.get("qos") or 0)
     except (TypeError, ValueError):
-        raise ApiError("qos 必须是整数 0 或 1") from None
-    if qos not in (0, 1):
-        raise ApiError("只支持 QoS 0/1；QoS 2 未实现")
+        raise ApiError("qos 必须是整数 0/1/2") from None
+    if qos not in (0, 1, 2):
+        raise ApiError("只支持 QoS 0/1/2")
     retain = bool(data.get("retain"))
     live = _live(middleware)
     if live is not None:

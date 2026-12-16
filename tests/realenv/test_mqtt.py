@@ -9,8 +9,9 @@
 同一份用例必须 ``SQLITEANY_E2E_TARGET=real|sim`` 两个目标都通过；真实目标是
 Mosquitto 2.0.20（本机原生进程，127.0.0.1:11883）。
 
-文档明确不做的功能（QoS 2、离线队列、QoS 1 重传）用 ``is_real`` 分支写成
+文档明确不做的功能（离线队列、QoS 1 重传）用 ``is_real`` 分支写成
 documented-gap 用例：真实侧断言完整语义，模拟层侧断言其明确的缺口行为。
+QoS 2 已实现，按完整四步握手与真实 Mosquitto 对比。
 """
 from __future__ import annotations
 
@@ -60,8 +61,8 @@ def _packet(first: int, body: bytes) -> bytes:
 
 
 def _publish_packet(topic: str, payload: bytes, qos: int, retain: bool,
-                    packet_id: int) -> bytes:
-    first = 0x30 | (qos << 1) | (1 if retain else 0)
+                    packet_id: int, dup: bool = False) -> bytes:
+    first = 0x30 | (qos << 1) | (1 if retain else 0) | (0x08 if dup else 0)
     body = _field(topic)
     if qos:
         body += struct.pack(">H", packet_id)
@@ -188,11 +189,12 @@ class RawMqtt:
         return int.from_bytes(payload[:2], "big")
 
     def publish(self, topic: str, payload: bytes = b"", *, qos: int = 0,
-                retain: bool = False, packet_id: int | None = None) -> int:
+                retain: bool = False, dup: bool = False,
+                packet_id: int | None = None) -> int:
         pid = 0
         if qos:
             pid = self.next_pid() if packet_id is None else packet_id
-        self.send_raw(_publish_packet(topic, payload, qos, retain, pid))
+        self.send_raw(_publish_packet(topic, payload, qos, retain, pid, dup))
         return pid
 
     def read_puback(self, timeout: float | None = None) -> int:
@@ -203,6 +205,34 @@ class RawMqtt:
 
     def puback(self, packet_id: int) -> None:
         self.send(0x40, struct.pack(">H", packet_id))
+
+    def pubrec(self, packet_id: int) -> None:
+        self.send(0x50, struct.pack(">H", packet_id))
+
+    def pubrel(self, packet_id: int) -> None:
+        self.send(0x62, struct.pack(">H", packet_id))
+
+    def pubcomp(self, packet_id: int) -> None:
+        self.send(0x70, struct.pack(">H", packet_id))
+
+    def _read_ack(self, kind: int, timeout: float | None = None) -> int:
+        head, body = self.read_packet(timeout)
+        if head >> 4 != kind:
+            raise AssertionError(
+                f"期望报文类型 {kind}，收到 {head >> 4}（{head:#x}）")
+        return int.from_bytes(body[:2], "big")
+
+    def read_pubrec(self, timeout: float | None = None) -> int:
+        return self._read_ack(5, timeout)
+
+    def read_pubrel(self, timeout: float | None = None) -> int:
+        head, body = self.read_packet(timeout)
+        if head != 0x62:
+            raise AssertionError(f"期望 PUBREL 0x62，收到 {head:#x}")
+        return int.from_bytes(body[:2], "big")
+
+    def read_pubcomp(self, timeout: float | None = None) -> int:
+        return self._read_ack(7, timeout)
 
     def read_publish_or_none(self, timeout: float = WAIT) -> dict | None:
         """读一条 PUBLISH；超时返回 ``None``（等待类断言用它，避免吞掉真实关闭）。"""
@@ -908,28 +938,31 @@ class MqttDataParity(MqttParity):
         pub.publish(topic, payload)
         self.assertEqual(sub.read_publish(WAIT)["payload"], payload)
 
-    def test_d05_qos2_documented_gap(self):
-        """documented gap：QoS 2 在真实侧可用（SUBACK=2、PUBREC），模拟层明确降级/断开。"""
+    def test_d05_qos2_four_step_handshake(self):
+        """QoS 2 四步握手：SUBACK=2、PUBREC/PUBREL/PUBCOMP、重复 PUBLISH 不重复投递。"""
         topic = self.topic("d05/q2")
         sub = self.raw()
         sub.connect(self.uid("d05-sub"))
         _, codes = sub.subscribe([(topic, 2)], packet_id=0x77)
-        if self.is_real:
-            self.assertEqual(codes, [2], "真实 Mosquitto 接受 QoS 2 订阅")
-        else:
-            self.assertEqual(codes, [1], "模拟层把 QoS 2 订阅降级为 1（documented gap）")
+        self.assertEqual(codes, [2], "QoS 2 订阅应授予 2")
 
         pub = self.raw()
         pub.connect(self.uid("d05-pub"))
-        pid = pub.publish(topic, b"q2", qos=2, packet_id=0x66)
-        status, payload = pub.event(3.0)
-        if self.is_real:
-            self.assertEqual(status, "packet", "真实 Mosquitto 应回 PUBREC")
-            head, body = payload
-            self.assertEqual(head >> 4, 5)
-            self.assertEqual(int.from_bytes(body[:2], "big"), 0x66)
-        else:
-            self.assertEqual(status, "closed", "模拟层收到 QoS 2 PUBLISH 会断开（documented gap）")
+        pub.publish(topic, b"q2", qos=2, packet_id=0x66)
+        self.assertEqual(pub.read_pubrec(WAIT), 0x66, "应回 PUBREC")
+        # 重复 PUBLISH（同 packet id + DUP）：只重发 PUBREC，不重复投递
+        pub.publish(topic, b"q2", qos=2, dup=True, packet_id=0x66)
+        self.assertEqual(pub.read_pubrec(WAIT), 0x66, "重复 PUBLISH 应重发 PUBREC")
+
+        message = sub.read_publish(WAIT)
+        self.assertEqual((message["payload"], message["qos"]), (b"q2", 2))
+        sub.pubrec(message["packet_id"])
+        self.assertEqual(sub.read_pubrel(WAIT), message["packet_id"])
+        sub.pubcomp(message["packet_id"])
+        self.assertEqual(sub.event(0.8)[0], "timeout", "重复 PUBLISH 不应重复投递")
+
+        pub.pubrel(0x66)
+        self.assertEqual(pub.read_pubcomp(WAIT), 0x66, "应回 PUBCOMP")
 
 
 if __name__ == "__main__":
