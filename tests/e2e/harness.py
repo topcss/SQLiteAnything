@@ -279,6 +279,13 @@ def _probe_vector(port: int) -> None:
         raise OSError(f"Qdrant 探活失败，HTTP {status}: {body[:200]!r}")
 
 
+def _probe_influxdb(port: int) -> None:
+    """InfluxDB 探活：``GET /ping`` 返回 204 即就绪。"""
+    status, _, body = http_call(port, "GET", "/ping", timeout=2.0)
+    if status != 204:
+        raise OSError(f"InfluxDB 探活失败，HTTP {status}: {body[:200]!r}")
+
+
 def _probe_mqtt(port: int) -> None:
     """MQTT 探活：发 CONNECT，收到 CONNACK（``0x20``）即就绪。"""
     client_id = b"parity-probe"
@@ -306,6 +313,7 @@ _PROBES = {
     "mysql80": _probe_mysql,
     "vector": _probe_vector,
     "mqtt": _probe_mqtt,
+    "influxdb": _probe_influxdb,
 }
 
 

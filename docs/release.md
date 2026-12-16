@@ -51,7 +51,7 @@ python scripts\build_release.py --no-smoke      :: 跳过启动冒烟
    --onefile --console
    --add-data ui;ui
    --add-data docs/completeness.json;docs
-   --hidden-import server.redis ... server.nacos server.console
+   --hidden-import server.redis ... server.nacos server.influxdb server.console
    ```
 
    中间件是通过 `server/__init__.py` 的字符串注册表按需加载的，

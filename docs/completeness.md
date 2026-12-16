@@ -25,6 +25,7 @@
 | S3 / MinIO | full | 477 | 38 | 25 操作；无多版本/真实 ACL/生命周期 |
 | Kafka | full | 173 | 24 | 21 API；单 broker，无事务/多副本/SASL |
 | Nacos | partial | 56 | 20 | 注册+配置 v1 HTTP；**无 gRPC/集群/鉴权** |
+| InfluxDB | partial | 185 | 16 | 1.8 HTTP 子集：line protocol 写入 + InfluxQL SELECT/聚合/SHOW/库表管理；**无 GROUP BY/连续查询/鉴权** |
 | Web 控制台 | full | 52 | — | 10 个中间件控制台 + 概览/性能监控/设置/能力覆盖；ES/Mongo 分页、Neo4j 图谱、示例数据、能力 tab |
 
 ## 最近一次验证

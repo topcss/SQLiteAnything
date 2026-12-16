@@ -15,6 +15,7 @@ import * as s3Page from "../s3/index.js";
 import * as kafkaPage from "../kafka/index.js";
 import * as mqttPage from "../mqtt/index.js";
 import * as nacosPage from "../nacos/index.js";
+import * as influxdbPage from "../influxdb/index.js";
 import * as completenessPage from "../completeness/index.js";
 import * as settingsPage from "../settings/index.js";
 
@@ -34,6 +35,7 @@ const NAV = [
   { section: "mqtt", label: "MQTT", icon: "radio", page: mqttPage, category: "messaging" },
   { section: "s3", label: "MinIO", icon: "hard-drive", page: s3Page, category: "storage" },
   { section: "nacos", label: "Nacos", icon: "network", page: nacosPage, category: "governance" },
+  { section: "influxdb", label: "InfluxDB", icon: "activity", page: influxdbPage, category: "timeseries" },
   { section: "completeness", label: "能力覆盖", icon: "shield-check", page: completenessPage, group: "workbench" },
 ];
 
@@ -43,6 +45,7 @@ const CATEGORIES = [
   { id: "nonrelational", title: "非关系型" },
   { id: "vector", title: "向量库" },
   { id: "search", title: "搜索" },
+  { id: "timeseries", title: "时序库" },
   { id: "messaging", title: "消息通信" },
   { id: "storage", title: "对象存储" },
   { id: "governance", title: "服务治理" },
@@ -378,10 +381,11 @@ function showHelp() {
           <li>Kafka：topic、分区 offset、消息读取/生产</li>
           <li>MQTT：保留消息、会话订阅、发布测试消息</li>
           <li>注册配置：服务、实例、心跳、配置、历史版本、命名空间</li>
+          <li>InfluxDB：库、measurement、tag/field 键与原始点只读浏览</li>
           <li>能力覆盖：各中间件的实现完整度与真实环境对比登记</li>
         </ul>
-        <p>每个中间件控制台右上角都有「载入示例 / 清空示例」：示例数据命名固定，
-        清理时不会动你自己创建的数据，适合快速体验控制台交互。</p>
+        <p>多数中间件控制台右上角有「载入示例 / 清空示例」：示例数据命名固定，
+        清理时不会动你自己创建的数据，适合快速体验控制台交互（InfluxDB 页面为只读浏览，无示例按钮）。</p>
         <p style="margin-bottom:0"><b>安全提示</b>：控制台没有登录鉴权，默认只监听
         <code class="mono">127.0.0.1</code>，请勿暴露到公网。</p>
       </div>`,

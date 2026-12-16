@@ -15,6 +15,7 @@
     SQLITEANY_REAL_MQTT_PORT=11883
     SQLITEANY_REAL_MYSQL57_PORT=13306
     SQLITEANY_REAL_MYSQL80_PORT=13307
+    SQLITEANY_REAL_INFLUXDB_PORT=18086
 
 凭据固定为 compose 里的本地开发值（PostgreSQL 的 postgres/postgres、
 MySQL 的 root/root、MinIO 的 minioadmin/minioadmin，其余无认证）。
@@ -42,6 +43,7 @@ QDRANT_PORT = _port("QDRANT", 16333)
 MQTT_PORT = _port("MQTT", 11883)
 MYSQL57_PORT = _port("MYSQL57", 13306)
 MYSQL80_PORT = _port("MYSQL80", 13307)
+INFLUXDB_PORT = _port("INFLUXDB", 18086)
 
 S3_ACCESS_KEY = os.environ.get("SQLITEANY_REAL_S3_ACCESS_KEY", "minioadmin")
 S3_SECRET_KEY = os.environ.get("SQLITEANY_REAL_S3_SECRET_KEY", "minioadmin")
@@ -70,4 +72,5 @@ ALL = {
     "mqtt": (HOST, MQTT_PORT),
     "mysql57": (HOST, MYSQL57_PORT),
     "mysql80": (HOST, MYSQL80_PORT),
+    "influxdb": (HOST, INFLUXDB_PORT),
 }

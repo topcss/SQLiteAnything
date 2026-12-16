@@ -46,6 +46,7 @@ DATA_FILES = {
     "kafka": "kafka.db",
     "mqtt": "mqtt.db",
     "nacos": "nacos.db",
+    "influxdb": "influxdb.db",
 }
 
 #: 已提供 Web 控制台的中间件
@@ -77,6 +78,8 @@ SERVICE_SPECS: tuple[dict, ...] = (
      "summary": "MQTT 3.1.1 broker：会话、订阅、retained 消息"},
     {"name": "nacos", "label": "Nacos", "kind": "注册配置中心",
      "summary": "注册中心 + 配置中心：服务、实例、配置、长轮询"},
+    {"name": "influxdb", "label": "InfluxDB", "kind": "时序库",
+     "summary": "时序数据库：line protocol 写入、InfluxQL 子集、SHOW/聚合"},
 )
 
 SPEC_BY_NAME = {spec["name"]: spec for spec in SERVICE_SPECS}

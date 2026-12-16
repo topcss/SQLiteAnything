@@ -13,6 +13,7 @@
 #   mqtt       11883 -> 1883
 #   mysql57    13306 -> 3306
 #   mysql80    13307 -> 3306
+#   influxdb   18086 -> 8086
 #
 # 用法：
 #   docker compose -f realenv/docker-compose.yml up -d
@@ -217,3 +218,17 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+
+  influxdb:
+    image: influxdb:1.8.10
+    container_name: sqliteany-real-influxdb
+    environment:
+      - INFLUXDB_HTTP_LOG_ENABLED=false
+    ports:
+      - "18086:8086"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8086/ping -o /dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s

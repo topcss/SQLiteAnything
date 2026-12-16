@@ -24,6 +24,7 @@ from ..paths import app_root, bundle_root
 from ..s3.http import HttpError, HttpResponse, Request
 from ..supervisor import CONSOLE_NAMES, DATA_FILES, SERVICE_SPECS
 from . import es as es_api
+from . import influxdb as influxdb_api
 from . import kafka as kafka_api
 from . import mongo as mongo_api
 from . import mqtt as mqtt_api
@@ -59,6 +60,7 @@ _SERVICE_ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/mysql57", "mysql57"),
     ("/api/mysql80", "mysql80"),
     ("/api/vector", "vector"),
+    ("/api/influxdb", "influxdb"),
 )
 
 
@@ -150,6 +152,8 @@ def dispatch(middleware, request: Request) -> HttpResponse:
             return mysql_api.handle(middleware, request)
         if path.startswith("/api/vector"):
             return vector_api.handle(middleware, request)
+        if path.startswith("/api/influxdb"):
+            return influxdb_api.handle(middleware, request)
         raise ApiError(f"未知接口：{request.method} {path}", status=404,
                        code="NotFound")
     except ApiError as exc:

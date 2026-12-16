@@ -48,7 +48,7 @@ from server.version import __version__ as CURRENT_VERSION  # noqa: E402
 HIDDEN_IMPORTS = (
     "server.redis", "server.mongo", "server.es", "server.neo4j",
     "server.pgwire", "server.vector", "server.s3", "server.kafka",
-    "server.mqtt", "server.nacos", "server.console",
+    "server.mqtt", "server.nacos", "server.influxdb", "server.console",
     "server.console.api", "server.console.demo", "server.console.metrics",
 )
 
@@ -179,7 +179,7 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
 def smoke_test(exe: Path) -> None:
     """起一个只开 UI 的临时配置，验证 exe 能启动并服务页面。"""
     services = ("redis", "mongo", "es", "neo4j", "pgwire", "vector",
-                "s3", "kafka", "mqtt", "nacos")
+                "s3", "kafka", "mqtt", "nacos", "influxdb")
     used: set[int] = set()
     def next_port() -> int:
         while True:

@@ -26,6 +26,7 @@ const SERVICE_ICONS = {
   kafka: "radio",
   mqtt: "radio",
   nacos: "network",
+  influxdb: "activity",
 };
 
 function formatUptime(seconds) {

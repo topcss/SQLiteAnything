@@ -196,6 +196,31 @@ def check_mqtt() -> list[str]:
     return []
 
 
+def check_influxdb() -> list[str]:
+    """InfluxDB 残留：对比用例建的库（带唯一前缀）。"""
+    import http.client
+    import json
+    import urllib.parse
+
+    conn = http.client.HTTPConnection(endpoints.HOST, endpoints.INFLUXDB_PORT, timeout=8)
+    try:
+        conn.request("GET", "/query?" + urllib.parse.urlencode({"q": "SHOW DATABASES"}))
+        response = conn.getresponse()
+        body = response.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    if response.status != 200:
+        return []
+    payload = json.loads(body)
+    found: list[str] = []
+    for result in payload.get("results", []):
+        for series in result.get("series", []):
+            for row in series.get("values", []):
+                if row and _ours(str(row[0])):
+                    found.append(f"influxdb database: {row[0]}")
+    return found
+
+
 CHECKS = {
     "redis": check_redis,
     "mongo": check_mongo,
@@ -207,6 +232,7 @@ CHECKS = {
     "pgwire": check_pgwire,
     "vector": check_vector,
     "mqtt": check_mqtt,
+    "influxdb": check_influxdb,
 }
 
 

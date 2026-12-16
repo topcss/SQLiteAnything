@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-16",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -527,6 +527,60 @@
         "加密配置",
         "导入导出",
         "推送轨迹"
+      ]
+    },
+    {
+      "name": "influxdb",
+      "label": "InfluxDB",
+      "status": "partial",
+      "summary": "InfluxDB 1.8 HTTP 子集：line protocol 写入、InfluxQL SELECT/聚合/SHOW/库表管理、只读控制台；无 GROUP BY/连续查询/集群。",
+      "tests": 185,
+      "parity": 16,
+      "capabilities": [
+        {
+          "name": "/ping 与 line protocol 写入",
+          "status": "full",
+          "note": "四种 field 类型、转义、空 tag、precision、批量、gzip；坏行 400 且保留前缀"
+        },
+        {
+          "name": "SELECT 与过滤",
+          "status": "full",
+          "note": "字段投影/通配、tag 与 time 条件（= != AND、RFC3339/epoch）、ORDER BY time、LIMIT/OFFSET"
+        },
+        {
+          "name": "聚合",
+          "status": "full",
+          "note": "count/mean/sum/min/max/first/last、count(*)；无 GROUP BY"
+        },
+        {
+          "name": "SHOW 与库表管理",
+          "status": "full",
+          "note": "DATABASES/MEASUREMENTS/TAG KEYS/FIELD KEYS/TAG VALUES；CREATE/DROP DATABASE、DROP MEASUREMENT、DELETE FROM"
+        },
+        {
+          "name": "GROUP BY / 连续查询 / retention policy",
+          "status": "none",
+          "note": "明确 400；无 GROUP BY time、CQ、RP"
+        },
+        {
+          "name": "鉴权 / TLS / 集群",
+          "status": "none",
+          "note": "u/p 参数接受但忽略；无认证、无 TLS、单进程"
+        },
+        {
+          "name": "Web 控制台（只读）",
+          "status": "full",
+          "note": "库 / measurement / tag 与 field 键 / 原始点预览；写走 HTTP 端口"
+        }
+      ],
+      "gaps": [
+        "GROUP BY time / GROUP BY tag",
+        "连续查询（CQ）与 retention policy",
+        "subquery / JOIN / INTO / SELECT 嵌套",
+        "正则查询（=~ / !~）",
+        "SHOW SERIES / SHOW RETENTION POLICIES / SHOW STATS",
+        "鉴权 / TLS / 集群",
+        "field type conflict 校验（后写覆盖先写）"
       ]
     },
     {

@@ -34,6 +34,7 @@ ui/
 ├─ kafka/index.js          # topic、分区 offset、消息读取/生产
 ├─ mqtt/index.js           # 会话、订阅、retained 消息、发布测试
 ├─ nacos/index.js          # 注册配置：服务/实例/配置/历史/命名空间
+├─ influxdb/index.js       # 时序库（只读）：库、measurement、tag/field 键、原始点
 └─ completeness/index.js   # 能力覆盖：读取 docs/completeness.json（按中间件 tab）
 ```
 

@@ -20,6 +20,7 @@ REGISTRY = {
     "kafka": ("server.kafka", "KafkaMiddleware"),
     "mqtt": ("server.mqtt", "MqttMiddleware"),
     "nacos": ("server.nacos", "NacosMiddleware"),
+    "influxdb": ("server.influxdb", "InfluxDBMiddleware"),
     "ui": ("server.console", "ConsoleMiddleware"),
 }
 
