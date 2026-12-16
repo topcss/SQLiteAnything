@@ -49,7 +49,6 @@ Field/Null/Key、`information_schema.COLUMNS.DATA_TYPE`、`SHOW CREATE TABLE`
 | 现象 | 真实 MySQL | 模拟层 |
 |---|---|---|
 | 无变化 `UPDATE` 的 `affected_rows` | 0（changed rows） | 匹配行数（SQLite 语义） |
-| `UPDATE/DELETE ... LIMIT n` | 支持 | 1064 |
 | 字符串反斜杠转义 | `\n` 等按 MySQL 规则解释 | 按 SQLite 原样存储，`LENGTH` 可能不同 |
 | 5.7 `SHOW COLUMNS` 的 `Type` | `bigint(20)`（显示宽度） | `bigint` |
 | 8.0 `SHOW COLUMNS` 的 `Extra` | `DEFAULT_GENERATED` | 空 |
@@ -80,6 +79,7 @@ Field/Null/Key、`information_schema.COLUMNS.DATA_TYPE`、`SHOW CREATE TABLE`
 - `caching_sha2` 的 RSA 公钥交换 / TLS；
 - 并发写压力、锁等待、`database is locked` 的重试行为；
 - 超大结果集、多语句、`LOAD DATA`；
+- `UPDATE/DELETE ... ORDER BY/LIMIT` 已按 MySQL 语法在模拟层实现，但本次改动未重跑真实容器对拍；
 - 5.7 与 8.0 的 SQL 方言差异（CTE、窗口函数）目前模拟层未按版本拦截。
 
 ## 6. 复现

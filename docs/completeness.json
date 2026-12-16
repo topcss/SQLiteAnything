@@ -215,7 +215,7 @@
       "label": "MySQL 5.7",
       "status": "partial",
       "summary": "MySQL 5.7 协议：native 认证、文本查询、DDL、SHOW、information_schema、预处理语句；单库映射。",
-      "tests": 56,
+      "tests": 96,
       "parity": 21,
       "capabilities": [
         {
@@ -226,7 +226,7 @@
         {
           "name": "文本查询",
           "status": "full",
-          "note": "SELECT/DML/DDL、LIMIT a,b、@@ 变量、常用函数"
+          "note": "SELECT/DML/DDL、LIMIT a,b、UPDATE/DELETE ORDER BY/LIMIT、@@ 变量、常用函数"
         },
         {
           "name": "元数据",
@@ -262,7 +262,7 @@
       "label": "MySQL 8.0",
       "status": "partial",
       "summary": "MySQL 8.0 协议：caching_sha2 认证、文本查询、DDL、SHOW、information_schema、预处理语句；单库映射。",
-      "tests": 56,
+      "tests": 96,
       "parity": 21,
       "capabilities": [
         {
@@ -273,7 +273,7 @@
         {
           "name": "文本查询",
           "status": "full",
-          "note": "SELECT/DML/DDL、LIMIT a,b、@@ 变量、常用函数"
+          "note": "SELECT/DML/DDL、LIMIT a,b、UPDATE/DELETE ORDER BY/LIMIT、@@ 变量、常用函数"
         },
         {
           "name": "元数据",
