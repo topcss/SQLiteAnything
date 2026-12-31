@@ -91,8 +91,9 @@ function drawFrame() {
             <select class="select" id="mqtt-pub-qos">
               <option value="0">0 · 最多一次</option>
               <option value="1">1 · 至少一次</option>
+              <option value="2">2 · 恰好一次</option>
             </select>
-            <span class="hint">QoS 2 未实现</span></div>
+            <span class="hint">按订阅授予的 QoS 走 min(消息 QoS, 授予 QoS)</span></div>
           <div class="field full"><label>Payload</label>
             <textarea class="textarea" id="mqtt-pub-payload" placeholder="消息内容（UTF-8 文本）" style="min-height:110px"></textarea></div>
           <div class="field"><label>保留消息</label>

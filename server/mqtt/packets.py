@@ -25,7 +25,8 @@ __all__ = [
     "TYPE_UNSUBSCRIBE", "TYPE_UNSUBACK", "TYPE_PINGREQ", "TYPE_PINGRESP",
     "TYPE_DISCONNECT", "TYPE_NAMES", "MAX_REMAINING_LENGTH", "MAX_STRING_BYTES",
     "Reader", "type_name", "encode_remaining_length", "decode_remaining_length",
-    "build_packet", "connack", "puback", "suback", "unsuback", "pingresp",
+    "build_packet", "connack", "puback", "pubrec", "pubrel", "pubcomp",
+    "suback", "unsuback", "pingresp",
     "encode_publish", "parse_connect", "parse_publish", "parse_subscribe",
     "parse_unsubscribe", "parse_packet_id",
 ]
@@ -194,6 +195,21 @@ def puback(packet_id: int) -> bytes:
     return build_packet(0x40, struct.pack(">H", packet_id))
 
 
+def pubrec(packet_id: int) -> bytes:
+    """PUBREC（type 5）：QoS 2 第一步确认，固定头标志位 0。"""
+    return build_packet(0x50, struct.pack(">H", packet_id))
+
+
+def pubrel(packet_id: int) -> bytes:
+    """PUBREL（type 6）：QoS 2 第二步，固定头标志位必须是 0010。"""
+    return build_packet(0x62, struct.pack(">H", packet_id))
+
+
+def pubcomp(packet_id: int) -> bytes:
+    """PUBCOMP（type 7）：QoS 2 完成确认，固定头标志位 0。"""
+    return build_packet(0x70, struct.pack(">H", packet_id))
+
+
 def suback(packet_id: int, granted: list[int]) -> bytes:
     """SUBACK（type 9）：每个过滤器一个授予的 QoS。"""
     return build_packet(0x90, struct.pack(">H", packet_id) + bytes(granted))
@@ -212,8 +228,8 @@ def pingresp() -> bytes:
 def encode_publish(topic: str, payload: bytes, qos: int = 0, retain: bool = False,
                    dup: bool = False, packet_id: int = 0) -> bytes:
     """PUBLISH（type 3）：固定头标志位 = DUP/QoS/RETAIN，QoS>0 时带报文标识符。"""
-    if qos not in (0, 1):
-        raise ValueError(f"PUBLISH 只支持 QoS 0/1，收到 {qos}")
+    if qos not in (0, 1, 2):
+        raise ValueError(f"PUBLISH 只支持 QoS 0/1/2，收到 {qos}")
     first = 0x30
     if dup:
         first |= 0x08
@@ -351,7 +367,15 @@ def parse_unsubscribe(body: bytes) -> tuple[int, list[str]]:
 
 
 def parse_packet_id(body: bytes, packet_name: str = "报文") -> int:
-    """读 PUBACK 等只有报文标识符的报文；长度不足抛 ``ProtocolError``。"""
-    if len(body) < 2:
-        raise ProtocolError(f"{packet_name} 至少需要 2 字节报文标识符")
-    return int.from_bytes(body[:2], "big")
+    """读 PUBACK/PUBREC/PUBREL/PUBCOMP 的报文标识符。
+
+    这几类报文的报文体必须恰好 2 字节，且报文标识符不能为 0（MQTT-2.3.1-1）；
+    违反即抛 ``ProtocolError``（连接层据此断开）。
+    """
+    if len(body) != 2:
+        raise ProtocolError(
+            f"{packet_name} 的报文体必须恰好 2 字节报文标识符，实际 {len(body)} 字节")
+    packet_id = int.from_bytes(body, "big")
+    if packet_id == 0:
+        raise ProtocolError(f"{packet_name} 的报文标识符不能为 0")
+    return packet_id

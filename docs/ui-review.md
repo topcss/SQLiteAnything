@@ -86,7 +86,7 @@
 | Qdrant | collection/点/相似检索 | 建删 collection、点 upsert 表单、payload 过滤 UI |
 | S3 | 桶/对象/上传/预览/批量删 | 重命名/复制、桶策略、生命周期 |
 | Kafka | topic/分区/消息/生产 | 消费组 offset 重置、增加分区、批量生产 |
-| MQTT | retained/会话/发布 | 订阅模拟、retained 单条删除、QoS 2 明确禁用提示 |
+| MQTT | retained/会话/发布（QoS 0/1/2） | 订阅模拟、retained 单条删除 |
 | Nacos | 服务/实例/配置/历史/命名空间 | 配置灰度、监听者列表操作、集群信息 |
 
 ## 5. 建议的下一步（按投入产出排序）

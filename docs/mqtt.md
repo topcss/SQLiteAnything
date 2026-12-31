@@ -24,22 +24,22 @@ python main.py serve
 | 默认端口 | `1883` |
 | 数据文件 | `<data_dir>/mqtt.db`（WAL 模式，另有 `-wal` / `-shm` 临时文件） |
 | 传输 | 纯 TCP；不做 TLS、WebSocket |
-| QoS | 0 与 1；QoS 2 明确不支持（见第 5 节） |
+| QoS | 0、1 与 2；QoS 2 四步握手（入站按 Method B 去重，限制见第 5.1 节） |
 | 会话 | clean session 0/1；持久会话把**订阅**存进 SQLite |
 | 认证 | 单个 `user:pass`，或匿名；密码明文写在 `app.ini` / 命令行 |
 
 已经实现的行为：
 
-- 14 种 MQTT 控制报文的解析/编码（其中 QoS 2 三种报文明确拒绝）；
+- 14 种 MQTT 控制报文的解析/编码（含 QoS 2 的 PUBREC / PUBREL / PUBCOMP）；
 - CONNECT 的协议版本、client id、connect flags、will、username/password 解析；
-- PUBLISH 的 QoS 0/1、retain、DUP；QoS 1 回 PUBACK；
-- SUBSCRIBE 多过滤器、SUBACK、`+` / `#` 通配符、`$` 主题保护；
+- PUBLISH 的 QoS 0/1/2、retain、DUP；QoS 1 回 PUBACK，QoS 2 走 PUBREC / PUBREL / PUBCOMP；
+- SUBSCRIBE 多过滤器、SUBACK（如实授予 0/1/2）、`+` / `#` 通配符、`$` 主题保护；
 - UNSUBSCRIBE / UNSUBACK、PINGREQ / PINGRESP、DISCONNECT；
 - retained 消息落库、新订阅补发、空 payload 删除；
 - clean session=1 断开即清理；clean=0 恢复订阅并回 `session_present=1`；
 - 同 client id 顶号、keepalive 超时、异常断开触发 will；
-- 控制台概览 / retained / 会话 / 发布测试消息四个接口；
-- 78 个进程内用例（不依赖 paho-mqtt）。
+- 控制台概览 / retained / 会话 / 发布测试消息四个接口（发布支持 QoS 0/1/2）；
+- 99 个进程内用例（不依赖 paho-mqtt）。
 
 代码位置：
 
@@ -48,11 +48,11 @@ python main.py serve
 | `server/mqtt/__init__.py` | 18 | 包导出：`MqttMiddleware`、`find_live_broker` |
 | `server/mqtt/errors.py` | 49 | 异常类型、CONNACK 返回码中文文案 |
 | `server/mqtt/session.py` | 125 | 主题名校验、过滤器校验、通配符匹配、内存会话对象 |
-| `server/mqtt/packets.py` | 362 | 固定头 / 剩余长度 / 14 种报文的编解码 |
+| `server/mqtt/packets.py` | 381 | 固定头 / 剩余长度 / 14 种报文的编解码 |
 | `server/mqtt/engine.py` | 276 | SQLite 三张表、写事务、会话与 retained 查询 |
-| `server/mqtt/core.py` | 572 | `MqttMiddleware` / `MqttHandler`：连接循环、认证、will、keepalive、投递 |
-| `server/console/mqtt.py` | 198 | `/api/mqtt/*` 控制台接口 |
-| `ui/mqtt/index.js` | 197 | 控制台页面 |
+| `server/mqtt/core.py` | 668 | `MqttMiddleware` / `MqttHandler`：连接循环、认证、will、keepalive、投递、QoS 2 状态机 |
+| `server/console/mqtt.py` | 201 | `/api/mqtt/*` 控制台接口 |
+| `ui/mqtt/index.js` | 201 | 控制台页面 |
 
 ---
 
@@ -204,12 +204,12 @@ MQTT 3.1.1 的固定头是 1 字节 `类型 << 4 | 标志位`，后面跟 1–4 
 | ---: | --- | --- | --- |
 | 1 | CONNECT | 客户端 → 服务端 | 完整解析；`MQTT`/4 与 `MQIsdp`/3 均接受；其它协议名直接断开 |
 | 2 | CONNACK | 服务端 → 客户端 | `session_present` + return code |
-| 3 | PUBLISH | 双向 | QoS 0/1；QoS 2 记日志后断开 |
+| 3 | PUBLISH | 双向 | QoS 0/1/2；入站 QoS 2 回 PUBREC，按 min 转发；retain / DUP 解析 |
 | 4 | PUBACK | 双向 | 入站 QoS 1 回确认；出站 QoS 1 的确认被消费 |
-| 5 | PUBREC | 双向 | **不支持**：收到即断开 |
-| 6 | PUBREL | 双向 | **不支持**：收到即断开 |
-| 7 | PUBCOMP | 双向 | **不支持**：收到即断开 |
-| 8 | SUBSCRIBE | 客户端 → 服务端 | 多过滤器；请求 QoS 2 降级为 1 |
+| 5 | PUBREC | 双向 | QoS 2 第一步：入站回确认；出站收到后回 PUBREL（未知 id 也回，等同 Mosquitto） |
+| 6 | PUBREL | 双向 | QoS 2 第二步：固定头标志位必须为 `0010`；回 PUBCOMP 并清入站去重 |
+| 7 | PUBCOMP | 双向 | QoS 2 完成：出站收到后清 pending；重复/未知 id 忽略 |
+| 8 | SUBSCRIBE | 客户端 → 服务端 | 多过滤器；如实授予请求的 QoS（0/1/2） |
 | 9 | SUBACK | 服务端 → 客户端 | 每个过滤器一个 granted QoS |
 | 10 | UNSUBSCRIBE | 客户端 → 服务端 | 多过滤器 |
 | 11 | UNSUBACK | 服务端 → 客户端 | 回显报文标识符 |
@@ -217,8 +217,23 @@ MQTT 3.1.1 的固定头是 1 字节 `类型 << 4 | 标志位`，后面跟 1–4 
 | 13 | PINGRESP | 服务端 → 客户端 | 空报文体 |
 | 14 | DISCONNECT | 客户端 → 服务端 | 正常断开，**不**触发 will |
 
-固定头标志位校验：SUBSCRIBE / UNSUBSCRIBE 必须是 `0010`；PUBACK、PINGREQ、
-DISCONNECT 必须为 `0`；PUBLISH 的低 4 位承载 DUP / QoS / RETAIN。违反即断开。
+固定头标志位校验：SUBSCRIBE / UNSUBSCRIBE / PUBREL 必须是 `0010`；PUBACK、
+PUBREC、PUBCOMP、PINGREQ、DISCONNECT 必须为 `0`；PUBLISH 的低 4 位承载
+DUP / QoS / RETAIN。违反即断开。
+
+QoS 2 四步握手（双向相同）：
+
+```
+发送方                                  接收方
+  |-- PUBLISH (qos=2, packet id) ------------>|
+  |<------------------------------ PUBREC ----|
+  |-- PUBREL (0010, packet id) -------------->|
+  |<------------------------------ PUBCOMP ---|
+```
+
+重复包处理：收到 PUBREL 之前，同一 packet id 的重复 PUBLISH 只重发 PUBREC、
+不重复投递；PUBCOMP 之后同 id 视为新消息；重复或未知 id 的 PUBREL 仍回 PUBCOMP；
+出站收到重复 PUBREC 会重发 PUBREL；重复/未知 PUBCOMP 忽略。
 
 ### 3.2 连接时序
 
@@ -269,10 +284,10 @@ MQTT 3.1.1 没有「错误响应」报文，所以错误分两类：
   password flag 置位但 username flag 未置位；
 - protocol name 不是 `MQTT` / `MQIsdp`（含大小写不符）；
 - 同一连接发第二次 CONNECT；
-- PUBLISH 的 topic 为空或含 `+` / `#`、QoS 位为 3、QoS 2；
-- SUBSCRIBE / UNSUBSCRIBE 的标志位不是 `0010`、过滤器非法、报文标识符为 0；
+- PUBLISH 的 topic 为空或含 `+` / `#`、QoS 位为 3、QoS>0 但报文标识符为 0；
+- SUBSCRIBE / UNSUBSCRIBE / PUBREL 的标志位不是 `0010`、过滤器非法、报文标识符为 0；
+- PUBACK / PUBREC / PUBCOMP 标志位非 0、报文体不是恰好 2 字节或报文标识符为 0；
 - PINGREQ / DISCONNECT 带标志位或报文体；
-- 收到 PUBREC / PUBREL / PUBCOMP；
 - 收到类型 0（保留）或客户端方向不该出现的 CONNACK / SUBACK / UNSUBACK /
   PINGRESP；
 - 报文体截断、剩余长度超过 4 字节、单报文超过 4 MiB。
@@ -288,8 +303,8 @@ MQTT 3.1.1 没有「错误响应」报文，所以错误分两类：
 ### 3.4 已验证客户端
 
 `paho-mqtt` 已用 `tests/e2e/test_mqtt.py` 的 `PahoE2E` 做过真实客户端回归；本轮新增的
-`tests/realenv/test_mqtt.py` 用同一份用例分别跑真实 Mosquitto 2.0.20 与模拟层，
-paho + 手写字节两条链路都覆盖（QoS 0/1、通配符、retained、会话、will、错误路径）。
+`tests/realenv/test_mqtt.py` 用同一份用例分别跑真实 Mosquitto 与模拟层，
+paho + 手写字节两条链路都覆盖（QoS 0/1/2、通配符、retained、会话、will、错误路径）。
 其余行为由 `tests/mqtt` 里手写字节的原始 socket 客户端覆盖（CONNECT / SUBSCRIBE /
 PUBLISH、retained、会话、will 等）。
 `mosquitto_pub/sub` 本机未安装，没有 CLI 回归；它走同一套 MQTT 3.1.1 报文，
@@ -305,10 +320,10 @@ PUBLISH、retained、会话、will 等）。
 | --- | --- | --- |
 | CONNECT | 完整 | 3.1.1 与 3.1；will、username、password、clean session、keepalive |
 | CONNACK | 完整 | 只由服务端发送 |
-| PUBLISH | QoS 0/1 | topic 通配符直接断开；QoS 2 直接断开；retain / DUP 解析 |
+| PUBLISH | QoS 0/1/2 | topic 通配符直接断开；入站 QoS 2 回 PUBREC；retain / DUP 解析 |
 | PUBACK | 完整 | 入站 QoS 1 的 PUBACK 在落库 + 推送后发出 |
-| PUBREC / PUBREL / PUBCOMP | 无 | 收到即断开（QoS 2 未实现） |
-| SUBSCRIBE | 完整 | 多过滤器；请求 QoS 2 → 授予 1 |
+| PUBREC / PUBREL / PUBCOMP | 完整 | QoS 2 四步握手；标志位、2 字节报文体、非 0 报文标识符校验 |
+| SUBSCRIBE | 完整 | 多过滤器；如实授予请求 QoS（0/1/2） |
 | SUBACK | 完整 | 与请求过滤器一一对应的 granted QoS |
 | UNSUBSCRIBE | 完整 | 多过滤器 |
 | UNSUBACK | 完整 | 回显报文标识符 |
@@ -325,8 +340,17 @@ PUBLISH、retained、会话、will 等）。
 - **retained**：`retain=1` 的 PUBLISH 落库；新订阅命中后先回 SUBACK，再补发
   一条 `retain=1` 的消息；同一次 SUBSCRIBE 里多个重叠过滤器都命中同一条 retained
   时，**每个新订阅各补发一条**（与真实 Mosquitto 一致，不按 topic 去重）；
-  `retain=1` 且 payload 为空 → 删除该 topic 的保留消息。
+  `retain=1` 且 payload 为空 → 删除该 topic 的保留消息。retained 保存发布时的
+  QoS（可为 2），补发时同样按 `min(retained.qos, 授予 QoS)` 投递。
   转发给已有订阅的实时消息 `retain=0`（符合 MQTT-3.3.1-9）。
+- **QoS 2**：入站收到 PUBLISH(qos=2) 先按 `min` 投递（Method B，含 retained 落库）
+  并记下 packet id，再回 PUBREC；收到 PUBREL 前同 id 的重复 PUBLISH 只重发 PUBREC、
+  不重复投递；收到 PUBREL 清去重记录并回 PUBCOMP（重复/未知也回），PUBCOMP 后同 id
+  视为新消息。出站向授予 QoS 2 的订阅者发 PUBLISH(qos=2)，收到 PUBREC 回 PUBREL，
+  收到 PUBCOMP 清 pending；重复 PUBREC 重发 PUBREL，未知 PUBREC 仍回 PUBREL，
+  重复/未知 PUBCOMP 忽略。详见第 5.1 节。
+- **will 的 QoS 2**：CONNECT 的 will QoS 允许 2；触发时按普通发布走 `min` 转发，
+  若 `will retain=1` 则 retained 以 qos=2 落库。
 - **clean session**：1 → 断开即删订阅与会话行，重连 `session_present=0`；
   0 → 订阅落库，重连 `session_present=1` 并恢复订阅。
 - **同 client id**：新连接顶掉旧连接；旧连接的 will 按会话是否续用处理：
@@ -354,7 +378,7 @@ PUBLISH、retained、会话、will 等）。
     "port": 1883,
     "bind": "127.0.0.1",
     "path": "E:\\...\\data\\mqtt.db",
-    "qos": [0, 1]
+    "qos": [0, 1, 2]
   }
 }
 ```
@@ -428,7 +452,8 @@ payload 不是合法 UTF-8 时 `binary=true`，同时给 `base64`，控制台不
 ```
 
 - `topic` 不能含 `+` / `#`；`payload` 必须是字符串（UTF-8）；
-- `qos` 只接受 0/1，2 返回 400；
+- `qos` 只接受 0/1/2，其它返回 400；控制台直接注入消息，不经过入站四步握手，
+  但对授予 QoS 2 的订阅者会按出站 QoS 2 流程推送；
 - `retain=true` 会写进 retained；`retain=true` 且空 payload 会删除；
 - 不经过 1883 端口，直接走 engine + 在线会话推送；
 - 控制台单独运行（没找到同进程 broker）时 `broker=false`、`delivered=0`，
@@ -436,18 +461,29 @@ payload 不是合法 UTF-8 时 `binary=true`，同时给 `base64`，控制台不
 
 ---
 
-## 5. 未支持与降级
+## 5. 限制、降级与未支持
 
-### 5.1 QoS 2（明确不支持）
+### 5.1 QoS 2（已支持，内存态限制）
 
-- 收到 **PUBLISH QoS 2**：记 WARN 日志（含 topic、peer），**立即断开连接**，
-  不发送 PUBREC，也不落库；客户端会看到连接被关闭，而不是「投递成功」。
-- 收到 PUBREC / PUBREL / PUBCOMP：同样记日志并断开。
-- **SUBSCRIBE 请求 QoS 2**：降级为 QoS 1，并在 SUBACK 里如实返回 `1`。
-  客户端从 SUBACK 就能看到降级，不会误以为拿到了 QoS 2。
-- 出站 QoS 1 消息的「未确认」只做内存跟踪（每连接最多 1024 条），
-  **不重传**；断开时随连接一起丢弃。因此不提供 MQTT 的「恰好一次」语义，
-  只能保证「至多一次 + 至少一次」的常规组合。
+- **入站（客户端 → broker）**：采用 MQTT 3.1.1 §4.3.3 Figure 4.3 的 **Method B**：
+  收到 PUBLISH(qos=2) 即投递（retained 落库 + 向订阅者按 `min(2, 授予 QoS)` 扇出）
+  并记录 packet id → 回 PUBREC。收到对应 PUBREL 之前，同 packet id 的重复 PUBLISH
+  （无论 DUP 位）只重发 PUBREC，**不会重复投递**；收到 PUBREL 后清掉该 id 并回
+  PUBCOMP（重复或未知 id 的 PUBREL 也回 PUBCOMP，符合 MQTT-4.3.3-2）。PUBCOMP
+  之后同 id 的 PUBLISH 视为新消息。
+- **出站（broker → 订阅者）**：SUBSCRIBE 请求 QoS 2 时 SUBACK 如实授予 `2`；
+  转发消息按 `min(消息 QoS, 授予 QoS)`，若为 2 则发 PUBLISH(qos=2) 并记 pending，
+  收到 PUBREC 后发 PUBREL，收到 PUBCOMP 后清 pending。重复 PUBREC 会重发同 id
+  的 PUBREL；未知 id 的 PUBREC 记 WARN 并仍回 PUBREL（与 Mosquitto 一致）；
+  重复/未知 id 的 PUBCOMP 忽略。
+- **限制**：
+  - 每个连接的出站未确认（QoS 1 等 PUBACK，QoS 2 等 PUBREC/PUBCOMP）共用一个
+    内存表，最多 **1024 条**（`MAX_PENDING_OUT`）；超过时丢弃最旧的跟踪项，不重传。
+  - QoS 2 的入站去重表与出站 pending **只在内存**，不写 SQLite；断开/重启后不保留，
+    也不做断线重传（与 QoS 1 的做法一致）。因此「恰好一次」只在单条连接生命周期
+    内成立；clean=0 重连后未确认的 QoS 1/2 不会自动重发，跨重连的恰好一次不保证。
+  - 每条连接最多 65535 个在飞 packet id（由报文格式决定）；实际受 1024 条 pending
+    上限约束。
 
 ### 5.2 其它未实现
 
@@ -472,7 +508,8 @@ payload 不是合法 UTF-8 时 `binary=true`，同时给 `base64`，控制台不
   异常断开、keepalive 超时、被顶号（非续用持久会话）才发 will。
 - 同一 client id 被顶号时，旧连接一定会关闭；旧 will 是否发布取决于会话是否续用
   （clean=0 → clean=0 不发，其它组合发），对齐 Mosquitto 2.0.20 实测行为。
-- 收到重复的 DUP 消息不会去重（没有 message id 记录表），按新消息处理。
+- QoS 0/1 的 DUP 消息不做跨消息去重，按新消息处理；QoS 2 仅在收到对应 PUBREL
+  之前按 packet id 去重（见 5.1）。
 - keepalive 超时按 **1.5 × keepalive** 严格判定并断开；真实 Mosquitto 受检查周期
   影响实测约 2 ×（仅时序差别，语义一致）。
 
@@ -499,16 +536,19 @@ TCP accept（server/daemon.py）
 
 1. 连接线程读固定头与剩余长度，取完整报文体；
 2. `packets.parse_publish` 校验 QoS 位、topic（非空、不含通配符）、报文标识符；
-3. QoS 2 → 写 WARN 日志并断开（结束）；
+3. QoS 2 入站：若 packet id 已在 `inbound_qos2` 去重表里 → 不投递、只重发 PUBREC；
+   否则记下 packet id 并继续走下一步（收到 PUBREL 时清掉该 id 并回 PUBCOMP）；
 4. `MqttMiddleware.publish(topic, payload, qos, retain)`：
-   1. `retain=1`：payload 非空 → `retained_put`（`BEGIN IMMEDIATE` 事务）；
+   1. `retain=1`：payload 非空 → `retained_put`（`BEGIN IMMEDIATE` 事务，保存 qos）；
       payload 为空 → `retained_delete`；
    2. 在 `_lock` 内取在线会话快照，并计算每个会话对该 topic 的最高订阅 QoS；
    3. 出锁后逐个会话 `send_publish`，投递 QoS = `min(消息 QoS, 订阅 QoS)`；
-      每个连接的 `send` 用自己的 `_lock` 保证一次完整 `sendall`；
+      每个连接的 `send` 用自己的 `_lock` 保证一次完整 `sendall`；出站 QoS 1/2
+      在 `pending` 里记 packet id 与状态；
 5. 返回推送数量；
-6. QoS 1 → 给发布者回 PUBACK（在落库 + 推送之后，PUBACK 表示已接受）；
-7. 发布者连接继续读下一个报文。
+6. QoS 1 → 给发布者回 PUBACK；QoS 2 → 回 PUBREC（都在落库 + 推送之后，表示已接受）；
+7. 发布者连接继续读下一个报文。出站 QoS 2 的后续握手由 `_handle_pubrec` /
+   `_handle_pubcomp` 推进：PUBREC → 发 PUBREL 并标 `pubcomp` → PUBCOMP → 清 pending。
 
 ### 6.3 线程与并发
 
@@ -593,7 +633,8 @@ sqlite3 data/mqtt.db ".backup 'data/mqtt-backup.db'"
 - `--no-log` 只输出到 stderr；
 - `-v` 打开连接/断开与每条报文的 INFO 日志（含 client id、topic、QoS、
   推送数量）；
-- 拒绝连接、QoS 2、协议错误都是 WARN；内部异常是 ERROR。
+- 拒绝连接、协议错误、未知 packet id 的 PUBREC 是 WARN；QoS 2 正常握手只有
+  verbose 下的 INFO；内部异常是 ERROR。
 
 ### 7.3 端口与监听
 
@@ -621,7 +662,7 @@ python main.py serve
 | clean=0 的订阅 | 保留，重连 `session_present=1` |
 | clean=1 的会话 | 不应存在；重启时即使有行也会在断开/启动阶段清掉 |
 | 在线连接 | 全部断开 |
-| will、未确认 QoS 1 | 不保留 |
+| will、未确认 QoS 1/2、QoS 2 入站去重状态 | 不保留（只在连接内存） |
 | `connected` 标志 | 启动时统一清 0 |
 
 ---
@@ -638,22 +679,25 @@ python -m unittest discover -s tests/mqtt -t .
 
 ### 8.2 用例分布
 
-共 **78** 个用例：
+共 **99** 个用例：
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | ---: | --- |
 | `tests/mqtt/test_connect.py` | 28 | CONNECT 成功、3.1/3.1.1、版本/协议名错误、client id 边界（3.1 与 3.1.1 都接受长 id、空 id + clean=0）、认证返回码、首包约束、重复 CONNECT、CONNECT 前 EOF/探活字节不刷 WARN |
-| `tests/mqtt/test_publish.py` | 25 | QoS 0/1、PUBACK、通配符（`+`/`#`/`$SYS`/空层级）、QoS 降级、重叠订阅、retained 增删改与补发、retain 标志、二进制、DUP、大 payload、非法 topic、QoS 2 断开 |
+| `tests/mqtt/test_publish.py` | 25 | QoS 0/1、PUBACK、通配符（`+`/`#`/`$SYS`/空层级）、QoS 降级、重叠订阅、retained 增删改与补发、retain 标志、二进制、DUP、大 payload、非法 topic、QoS 2 PUBREC |
+| `tests/mqtt/test_qos2.py` | 20 | 入站/出站 QoS 2 四步握手、重复 PUBLISH/PUBREL/PUBREC/PUBCOMP、未知 id、SUBACK 授予 2、持久会话恢复 QoS 2 订阅、QoS min 矩阵、retained/will QoS 2、非法标志位/报文标识符 0/截断报文体断开 |
 | `tests/mqtt/test_session.py` | 16 | clean 0/1、session_present、订阅恢复、断开清理、顶号（will 两种组合）、will（异常/正常/retain/QoS）、keepalive 超时、PING、并发发布扇出 |
-| `tests/mqtt/test_console.py` | 9 | 概览、retained 列表与 limit、会话清单、在线发布、离线只写 retained、非法 topic/QoS 2 拒绝 |
+| `tests/mqtt/test_console.py` | 10 | 概览、retained 列表与 limit、会话清单、在线发布（含 QoS 2）、离线只写 retained、非法 topic/QoS 3 拒绝 |
 
 `tests/mqtt/helper.py` 提供进程内 broker 与手写字节的 `RawMqttClient`
-（CONNECT / PUBLISH / SUBSCRIBE / UNSUBSCRIBE / PING / DISCONNECT 全部自己拼）。
+（CONNECT / PUBLISH / PUBACK / PUBREC / PUBREL / PUBCOMP / SUBSCRIBE /
+UNSUBSCRIBE / PING / DISCONNECT 全部自己拼）。
 
 ### 8.3 已验证的行为
 
 - CONNACK 的 0/1/2/4/5 返回码与「不回包直接断开」的边界；
-- QoS 0/1 端到端收发与 PUBACK；
+- QoS 0/1/2 端到端收发；QoS 2 双向四步握手、重复包与错误路径；
+- QoS 2 的 retained / will 落库与按 `min` 补发；
 - `+`、`#`、`$SYS` 保护、`a//b` 空层级、`sport/#` 匹配父层级；
 - retained 补发 retain=1、实时转发 retain=0、空 payload 删除、覆盖写；
 - clean=1 清理、clean=0 恢复订阅与 `session_present=1`；
@@ -702,9 +746,9 @@ python -m unittest discover -s tests/mqtt -t .
 | 维度 | 本实现 | Mosquitto / EMQX |
 | --- | --- | --- |
 | 协议版本 | 3.1.1 + 3.1 | 3.1 / 3.1.1 / 5.0 |
-| QoS 2 | 不支持：PUBLISH QoS 2 断开；SUBSCRIBE 请求 2 降为 1 | 完整四步握手 |
+| QoS 2 | 四步握手完整；入站 Method B 去重；出站 pending 只在内存（最多 1024/连接），不重传 | 完整四步握手；持久会话重连重传 PUBLISH/PUBREL |
 | 离线消息 | 不排队，只恢复订阅 | clean=0 时按队列策略离线排队 |
-| QoS 1 重传 | 不重传，pending 只在内存 | 定时重传、去重 |
+| QoS 1/2 重传 | 不重传，pending 只在内存 | 定时重传、去重 |
 | 会话过期 | 持久会话永久保留，直到 clean=1 连接覆盖 | 可配 session expiry |
 | will | 不持久化；服务关停不发；异常/超时发；顶号时 clean=0→clean=0 不发、其它组合发 | 持久会话的 will 也会保存；有 will delay（v5） |
 | keepalive 判定 | 1.5 × keepalive 严格超时 | 约 2 ×（受检查周期影响，语义一致） |
@@ -731,18 +775,20 @@ python -m unittest discover -s tests/mqtt -t .
 3. `tests/mqtt/`：加手写字节用例（正常 + 标志位错误 + 截断）；
 4. 更新本文档第 3、4 节与 `docs/completeness.json`（主控维护）。
 
-### 11.2 实现 QoS 2
+### 11.2 QoS 2 实现要点（已实现）
 
-需要新增：
-
-- 入站状态机：PUBLISH(QoS2) → 回 PUBREC → 收 PUBREL → 回 PUBCOMP；
-- 出站状态机：PUBLISH(QoS2) → 收 PUBREC → 发 PUBREL → 收 PUBCOMP；
-- 报文标识符去重表（按 client id + packet id，内存或 SQLite）；
-- SUBSCRIBE 不再降级，SUBACK 回 2；
-- 更新第 5、10 节的「未支持」说明。
-
-当前 `MqttHandler.pending` 已经按 packet id 跟踪出站 QoS 1，可以复用为
-QoS 2 的状态表起点。
+- 入站状态机：`MqttHandler.inbound_qos2`（packet id 集合）实现 Method B：
+  PUBLISH(qos=2) → 投递（retained + 扇出）+ 记 id → 回 PUBREC；重复 PUBLISH
+  只重发 PUBREC；PUBREL → 清 id + 回 PUBCOMP（重复/未知也回）。
+- 出站状态机：`MqttHandler.pending` 以 `(topic, bytes, qos, 状态)` 跟踪，状态为
+  `puback`（QoS 1）/ `pubrec`（QoS 2 等 PUBREC）/ `pubcomp`（已发 PUBREL 等 PUBCOMP）。
+  收到 PUBREC 把 `pubrec` 改为 `pubcomp` 并发 PUBREL；收到 PUBCOMP 删除。
+- 报文标识符由 `_next_packet_id()` 在 1–65535 间选未在 `pending` 里的值；
+  每条连接最多 `MAX_PENDING_OUT = 1024` 条未确认（超过丢最旧）。
+- SUBSCRIBE 如实授予 0/1/2，SUBACK 回显。
+- 持久化保持不变：只存 retained / sessions / subscriptions，QoS 2 inflight 不落库。
+- 改动 QoS 2 时同步更新第 3、4、5、10 节与 `tests/mqtt/test_qos2.py`、
+  `tests/e2e/test_mqtt.py`、`tests/realenv/test_mqtt.py`。
 
 ### 11.3 离线消息队列
 
@@ -843,10 +889,18 @@ topic 必须完全匹配过滤器（区分大小写、`/` 分隔）。
 服务端按 1.5 × keepalive 判超时。把 keepalive 调大、定期发 PINGREQ，或把
 keepalive 设为 0 关闭超时（本实现支持）。
 
-**Q：客户端 QoS 2 发布失败？**
+**Q：QoS 2 消息会重复或丢吗？**
 
-本实现不支持 QoS 2，服务端会记日志并断开。把发布和订阅的 QoS 降到 0/1；
-SUBSCRIBE 请求 2 会被降级为 1，SUBACK 里能看到。
+QoS 2 已支持完整四步握手：入站在收到 PUBLISH 时按 Method B 投递并去重，收到
+PUBREL 后清去重并回 PUBCOMP；出站按 PUBLISH → PUBREC → PUBREL → PUBCOMP 推进。
+但 inflight 状态只在内存：不重传、不跨重启保留，clean=0 重连也不会恢复未确认的
+QoS 1/2 消息（见 5.1）。
+
+**Q：客户端 QoS 2 发布为什么被断开？**
+
+检查报文：PUBREL 固定头必须是 `0x62`（标志位 `0010`），PUBREC / PUBCOMP 标志位
+必须为 0，PUBACK / PUBREC / PUBREL / PUBCOMP 的报文体必须恰好 2 字节且报文标识符
+非 0；PUBLISH(qos=2) 也必须带非 0 报文标识符。
 
 **Q：控制台 `POST /api/mqtt/publish` 返回 `delivered: 0`？**
 

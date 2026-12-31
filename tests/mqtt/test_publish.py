@@ -81,8 +81,8 @@ class PublishTests(BrokerCase):
         sub.connect("multi-filter")
         packet_id, codes = sub.subscribe([("m/a", 0), ("m/b", 1), ("m/c", 2)])
         self.assertEqual(packet_id, 1)
-        # 请求 2 降级为 1（本实现不实现 QoS 2）
-        self.assertEqual(codes, [0, 1, 1])
+        # SUBACK 如实回显请求的授予 QoS（含 2）
+        self.assertEqual(codes, [0, 1, 2])
 
     def test_plus_wildcard_matches_single_level(self):
         sub = self.subscriber("sensor/+/temp")
@@ -212,12 +212,15 @@ class PublishTests(BrokerCase):
         status, _ = outcome(pub)
         self.assertEqual(status, "closed")
 
-    def test_qos2_publish_disconnects(self):
+    def test_qos2_publish_gets_pubrec(self):
+        sub = self.subscriber("qos2/topic", qos=0)
         pub = self.client()
         pub.connect("qos2-publish")
-        pub.publish("qos2/topic", b"x", qos=2)
-        status, _ = outcome(pub)
-        self.assertEqual(status, "closed")
+        pub.publish("qos2/topic", b"x", qos=2, packet_id=1)
+        self.assertEqual(pub.read_pubrec(), 1)
+        self.assertEqual(sub.read_publish()["payload"], b"x")
+        pub.pubrel(1)
+        self.assertEqual(pub.read_pubcomp(), 1)
 
     def test_unsubscribe_stops_delivery(self):
         sub = self.subscriber("unsub/topic")

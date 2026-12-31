@@ -50,7 +50,7 @@ class ConsoleMqttTests(unittest.TestCase):
         data = payload_of(response)["data"]
         self.assertEqual(data["port"], self.broker.port)
         self.assertTrue(data["running"])
-        self.assertEqual(data["qos"], [0, 1])
+        self.assertEqual(data["qos"], [0, 1, 2])
         for key in ("onlineSessions", "subscriptions", "retained", "dataSize"):
             self.assertIn(key, data)
 
@@ -103,11 +103,26 @@ class ConsoleMqttTests(unittest.TestCase):
         self.assertEqual(response.status, 400)
         self.assertEqual(payload_of(response)["error"]["code"], "InvalidArgument")
 
-    def test_publish_rejects_qos2(self):
+    def test_publish_qos2_delivers_to_qos2_subscriber(self):
+        sub = self.client()
+        sub.connect("console-qos2-sub")
+        self.assertEqual(sub.subscribe([("console/qos2", 2)])[1], [2])
+        response = handle(self.console, make_request(
+            "POST", "/api/mqtt/publish",
+            body={"topic": "console/qos2", "payload": "x", "qos": 2}))
+        data = payload_of(response)["data"]
+        self.assertEqual((data["qos"], data["delivered"]), (2, 1))
+        message = sub.read_publish()
+        self.assertEqual(message["qos"], 2)
+        sub.pubrec(message["packet_id"])
+        self.assertEqual(sub.read_pubrel(), message["packet_id"])
+        sub.pubcomp(message["packet_id"])
+
+    def test_publish_rejects_qos3(self):
         with self.assertRaises(ApiError):
             handle(self.console, make_request(
                 "POST", "/api/mqtt/publish",
-                body={"topic": "console/qos2", "payload": "x", "qos": 2}))
+                body={"topic": "console/qos3", "payload": "x", "qos": 3}))
 
     def test_sessions_list_subscriptions(self):
         client = self.client()
