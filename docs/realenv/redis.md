@@ -2,18 +2,18 @@
 
 - 真实端点：`127.0.0.1:16379`（Redis 7.4.12，无密码；`realenv/docker-compose.yml`）
 - 模拟层：`python main.py serve --redis <port>`（RESP2 默认 / RESP3 `HELLO 3`）
-- 对比用例：[tests/realenv/test_redis.py](../../tests/realenv/test_redis.py)，34 条，
+- 对比用例：[tests/realenv/test_redis.py](../../tests/realenv/test_redis.py)，35 条，
   `KINDS=["redis"]`，同一份用例 `SQLITEANY_E2E_TARGET=real|sim` 两个目标全绿
 - 客户端：redis-py 8.2.0（RESP2 + RESP3）+ 裸 socket 手写 RESP
 
-## 1. 用例分布（34）
+## 1. 用例分布（35）
 
 | 组 | 条数 | 内容 |
 |---|---|---|
 | C（协议连接） | 4 | 单连接/关闭/重连、20 并发建连关闭、裸 RESP（PING/SET/GET/内联/流水线/TYPE 回复类型） |
 | M（元数据） | 9 | M01–M09：建表、键查询、RENAME、逻辑库、字段增改删、TTL、错误路径 |
 | D（数据） | 9 | D01–D09：全类型读写、批量、点查、过滤排序分页、聚合、批量删除、删除后检索、1MB/二进制/中文边界、覆盖写 |
-| 重点语义 | 8 | 错误类别、TTL/PTTL 边界、EXPIRE 条件、SCAN 游标与 COUNT、ZSET 同分排序、SET 选项、PUBSUB、事务 |
+| 重点语义 | 9 | 错误类别、TTL/PTTL 边界、EXPIRE 条件、SCAN 游标与 COUNT、ZSET 同分排序、ZRANGE BYSCORE/BYLEX、SET 选项、PUBSUB、事务 |
 | RESP3 | 4 | `HELLO 3` map、HGETALL map、ZSCORE double、ZRANGE WITHSCORES 二元组、客户端名/库号回显、RESP3 订阅模式 |
 
 断言只写协议/客户端可观察行为：不比较游标具体数值、`INFO` 绝对连接数、`COMMAND COUNT`、
@@ -61,16 +61,16 @@ ZSCORE/ZINCRBY double、ZRANGE WITHSCORES 二元组、XREAD map、空值 `_`。
 | `server/redis/commands/zset.py` | `cmd_zscan`、`_pop` | 同上；ZPOP 形状按 count 区分 |
 | `tests/redis/test_hash.py` | `test_wrong_type_and_arity_errors` | 按真实行为：缺失 key 时 HSCAN 不解析选项 |
 | `tests/redis/test_zset.py` | `test_protocol3` | `ZPOPMIN` 无 count 的真实 RESP3 扁平形状 |
-| `tests/realenv/test_redis.py` | 新增 | 34 条双目标对比用例 |
+| `tests/realenv/test_redis.py` | 新增 | 35 条双目标对比用例 |
 | `docs/realenv/redis.md` | 新增 | 本报告 |
 
 ## 4. 回归结果
 
 ```powershell
-$env:SQLITEANY_E2E_TARGET='real'; python -m unittest tests.realenv.test_redis -v   # 34 OK
-$env:SQLITEANY_E2E_TARGET='sim';  python -m unittest tests.realenv.test_redis -v   # 34 OK
+$env:SQLITEANY_E2E_TARGET='real'; python -m unittest tests.realenv.test_redis -v   # 35 OK
+$env:SQLITEANY_E2E_TARGET='sim';  python -m unittest tests.realenv.test_redis -v   # 35 OK
 python -m unittest tests.e2e.test_redis                                            # 27 OK
-python -m unittest discover -s tests/redis -t .                                    # 106 OK
+python -m unittest discover -s tests/redis -t .                                    # 110 OK
 ```
 
 ## 5. 遗留与 documented gap

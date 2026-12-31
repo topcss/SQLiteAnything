@@ -94,20 +94,239 @@ class ZSetCommandCase(unittest.TestCase):
                 [b"d", b"4", b"c", b"3"],
             )
             self.assertEqual(
-                r.execute_command("ZRANGE", "z", 0, -1, "LIMIT", 1, 2), [b"b", b"c"]
-            )
-            self.assertEqual(
                 r.execute_command("ZREVRANGE", "z", 0, 1), [b"d", b"c"]
             )
             self.assertEqual(
                 r.execute_command("ZREVRANGE", "z", 0, -1, "WITHSCORES"),
                 [b"d", b"4", b"c", b"3", b"b", b"2", b"a", b"1"],
             )
+            # 真实 Redis 的 LIMIT 只允许配合 BYSCORE/BYLEX，索引形式报错
             with self.assertRaises(redis.ResponseError) as ctx:
-                r.execute_command("ZRANGE", "z", 0, -1, "BYSCORE")
-            self.assertIn("BYSCORE/BYLEX", str(ctx.exception))
-            with self.assertRaises(redis.ResponseError):
-                r.execute_command("ZRANGE", "z", 0, -1, "BYLEX")
+                r.execute_command("ZRANGE", "z", 0, -1, "LIMIT", 1, 2)
+            self.assertEqual(
+                "syntax error, LIMIT is only supported in combination with "
+                "either BYSCORE or BYLEX",
+                str(ctx.exception),
+            )
+
+    def test_zrange_byscore(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("ZADD", "s", 1, "a", 2, "b", 2, "b2", 3, "c")
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", 1, 2, "BYSCORE"),
+                [b"a", b"b", b"b2"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", "(1", 2, "BYSCORE"),
+                [b"b", b"b2"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", "-inf", "+inf", "BYSCORE"),
+                [b"a", b"b", b"b2", b"c"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", "(1", "(3", "BYSCORE"),
+                [b"b", b"b2"],
+            )
+            # REV：参数顺序是 max 在前、min 在后
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", 3, 2, "BYSCORE", "REV"),
+                [b"c", b"b2", b"b"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", "(3", "(1", "BYSCORE", "REV"),
+                [b"b2", b"b"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "s", "(1", "(3", "BYSCORE", "REV"),
+                [],
+            )
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "s", "-inf", "+inf", "BYSCORE", "LIMIT", 1, 2,
+                    "WITHSCORES",
+                ),
+                [b"b", b"2", b"b2", b"2"],
+            )
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "s", "+inf", "-inf", "BYSCORE", "REV",
+                    "LIMIT", 1, 2,
+                ),
+                [b"b2", b"b"],
+            )
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "s", "-inf", "+inf", "BYSCORE", "LIMIT", 0, 0
+                ),
+                [],
+            )
+            # offset 为负：真实 Redis 返回空；count 为负：不限制条数
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "s", "-inf", "+inf", "BYSCORE", "LIMIT", -1, 2
+                ),
+                [],
+            )
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "s", "-inf", "+inf", "BYSCORE", "LIMIT", 0, -1
+                ),
+                [b"a", b"b", b"b2", b"c"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "missing", "-inf", "+inf", "BYSCORE"),
+                [],
+            )
+            r3 = srv.client(protocol=3)
+            self.assertEqual(
+                r3.execute_command(
+                    "ZRANGE", "s", "-inf", "+inf", "BYSCORE", "WITHSCORES"
+                ),
+                [[b"a", 1.0], [b"b", 2.0], [b"b2", 2.0], [b"c", 3.0]],
+            )
+
+    def test_zrange_bylex(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("ZADD", "lex", 0, "a", 0, "b", 0, "c", 0, "d", 0, "e")
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "-", "+", "BYLEX"),
+                [b"a", b"b", b"c", b"d", b"e"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "[b", "[d", "BYLEX"),
+                [b"b", b"c", b"d"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "(b", "(d", "BYLEX"),
+                [b"c"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "[b", "+", "BYLEX"),
+                [b"b", b"c", b"d", b"e"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "-", "(c", "BYLEX"),
+                [b"a", b"b"],
+            )
+            # REV：参数顺序是 max 在前、min 在后
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "+", "-", "BYLEX", "REV"),
+                [b"e", b"d", b"c", b"b", b"a"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "[d", "[b", "BYLEX", "REV"),
+                [b"d", b"c", b"b"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "[b", "[d", "BYLEX", "REV"),
+                [],
+            )
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "lex", "+", "-", "BYLEX", "REV", "LIMIT", 1, 2
+                ),
+                [b"d", b"c"],
+            )
+            self.assertEqual(
+                r.execute_command(
+                    "ZRANGE", "lex", "[b", "[d", "BYLEX", "LIMIT", 1, -1
+                ),
+                [b"c", b"d"],
+            )
+            # `[` / `(` 后为空串也是合法边界
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "[", "+", "BYLEX"),
+                [b"a", b"b", b"c", b"d", b"e"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "lex", "(", "+", "BYLEX"),
+                [b"a", b"b", b"c", b"d", b"e"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "missing", "-", "+", "BYLEX"), []
+            )
+            # 同分成员按字节序比较（大写在小写之前）
+            r.execute_command("ZADD", "bytes", 0, "a", 0, "B", 0, "b")
+            self.assertEqual(
+                r.execute_command("ZRANGE", "bytes", "-", "+", "BYLEX"),
+                [b"B", b"a", b"b"],
+            )
+
+    def test_zrange_bylex_cross_score(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("ZADD", "mix", 2, "a", 1, "b", 3, "c", 1, "d")
+            # 真实 Redis 文档：BYLEX 只在所有成员同分时有定义，跨分值结果未定义。
+            # 本实现确定性地按成员字节序过滤，再按 (score, member) 升/降序返回。
+            self.assertEqual(
+                r.execute_command("ZRANGE", "mix", "[b", "[d", "BYLEX"),
+                [b"b", b"d", b"c"],
+            )
+            self.assertEqual(
+                r.execute_command("ZRANGE", "mix", "[d", "[b", "BYLEX", "REV"),
+                [b"c", b"d", b"b"],
+            )
+
+    def test_zrange_mode_errors(self):
+        with RedisTestServer() as srv:
+            r = srv.client()
+            r.execute_command("ZADD", "z", 1, "a", 2, "b")
+            cases = (
+                (("ZRANGE", "z", 0, -1, "BYSCORE", "BYLEX"), "syntax error"),
+                (("ZRANGE", "z", 0, -1, "BYLEX", "BYSCORE"), "syntax error"),
+                (("ZRANGE", "z", 0, -1, "BYSCORE", "BYSCORE"), "syntax error"),
+                (("ZRANGE", "z", 0, -1, "REV", "REV"), "syntax error"),
+                (("ZRANGE", "z", 0, -1, "BYSCORE", "LIMIT", 1), "syntax error"),
+                (
+                    ("ZRANGE", "z", 0, -1, "LIMIT", 1, 2),
+                    "syntax error, LIMIT is only supported in combination with "
+                    "either BYSCORE or BYLEX",
+                ),
+                (
+                    ("ZRANGE", "z", 0, -1, "BYLEX", "WITHSCORES"),
+                    "syntax error, WITHSCORES not supported in combination with BYLEX",
+                ),
+                (
+                    ("ZRANGE", "z", 0, -1, "WITHSCORES", "BYLEX"),
+                    "syntax error, WITHSCORES not supported in combination with BYLEX",
+                ),
+                (
+                    ("ZRANGE", "z", "bad", 2, "BYSCORE"),
+                    "min or max is not a float",
+                ),
+                (
+                    ("ZRANGE", "z", 0, 10, "BYLEX"),
+                    "min or max not valid string range item",
+                ),
+                (
+                    ("ZRANGE", "z", "x", "[b", "BYLEX"),
+                    "min or max not valid string range item",
+                ),
+                (
+                    ("ZRANGE", "z", 0, -1, "BYSCORE", "LIMIT", "x", 2),
+                    "value is not an integer or out of range",
+                ),
+                (
+                    ("ZRANGE", "missing", "bad", 2, "BYSCORE"),
+                    "min or max is not a float",
+                ),
+            )
+            for argv, message in cases:
+                with self.subTest(argv=argv):
+                    with self.assertRaises(redis.ResponseError) as ctx:
+                        r.execute_command(*argv)
+                    self.assertEqual(message, str(ctx.exception))
+            r.sadd("plain", "x")
+            for argv in (
+                ("ZRANGE", "plain", 0, 1, "BYSCORE"),
+                ("ZRANGE", "plain", "-", "+", "BYLEX"),
+            ):
+                with self.assertRaises(redis.ResponseError) as ctx:
+                    r.execute_command(*argv)
+                self.assertIn("WRONGTYPE", str(ctx.exception))
 
     def test_zrangebyscore_and_count(self):
         with RedisTestServer() as srv:
@@ -137,6 +356,11 @@ class ZSetCommandCase(unittest.TestCase):
             self.assertEqual(r.execute_command("ZCOUNT", "s", "-inf", "+inf"), 4)
             self.assertEqual(r.execute_command("ZCOUNT", "s", "(1", 2), 2)
             self.assertEqual(r.execute_command("ZCOUNT", "s", "(2", "(3"), 0)
+            # LIMIT offset 为负时与真实 Redis 一致返回空
+            self.assertEqual(
+                r.execute_command("ZRANGEBYSCORE", "s", "-inf", "+inf", "LIMIT", -1, 2),
+                [],
+            )
             self.assertEqual(
                 r.execute_command("ZREVRANGEBYSCORE", "s", 3, 2), [b"c", b"b2", b"b"]
             )
