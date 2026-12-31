@@ -46,13 +46,23 @@ mapping 类型                   本实现口径
     要求 store 的 FTS 内容除了字符串叶子值之外也收录标量值的文本形式
     （``text_values``），否则这类查询会被预筛漏掉；只索引字符串叶子时，这类查询
     在语义层仍判对，但需要 store 侧配合（或退回全表扫）才能保证召回。
+11. ``fuzzy`` 用 Python 编辑距离（Levenshtein，``transpositions`` 时用 OSA 换位），
+    ``fuzziness`` 的 ``AUTO`` 与 ES 同规则（≤2 字符 0、3–5 字符 1、其余 2），按**查询词项**长度算；
+    ``text`` 字段把查询折成词项后与字段词项逐一比（任一在距离内即命中），``keyword``
+    整串区分大小写；只支持 ``text``/``keyword``（数值/布尔/日期显式 400），不做 FTS 预筛；
+12. ``match_bool_prefix`` 最后一个词项按前缀、其余按词项；``keyword`` 整串前缀
+    （不分词），``operator``/``minimum_should_match`` 按 clause 计数（与 ``match`` 同口径）；
+13. ``date_histogram`` 只按 **UTC** 分桶（``time_zone`` 只接受 UTC），``week`` 从周一开始，
+    ``key_as_string`` 恒为 ISO8601 毫秒格式；不支持 ``format``/``extended_bounds``/``offset``；
+14. ``histogram``/``date_histogram`` 的 ``min_doc_count`` 默认 0（与 ES 同口径：补齐首尾之间的
+    空桶），桶数超过 ``max_buckets``（65536）显式报错；``histogram`` 的 ``key`` 整数值回 ``int``。
 """
 from __future__ import annotations
 
 import copy
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import analyze
 from .errors import QueryError
@@ -573,6 +583,103 @@ def _match_phrase_field(source: dict, field: str, text, slop, mapping: dict) -> 
     return False
 
 
+def _edit_distance(left: str, right: str, *, transpositions: bool = False) -> int:
+    """Levenshtein 编辑距离；``transpositions`` 为真时相邻换位记 1 次（OSA）。"""
+    if left == right:
+        return 0
+    if not left:
+        return len(right)
+    if not right:
+        return len(left)
+    previous_previous: list[int] | None = None
+    previous = list(range(len(right) + 1))
+    for row in range(1, len(left) + 1):
+        current = [row]
+        for column in range(1, len(right) + 1):
+            cost = 0 if left[row - 1] == right[column - 1] else 1
+            value = min(previous[column] + 1,
+                        current[column - 1] + 1,
+                        previous[column - 1] + cost)
+            if (transpositions and previous_previous is not None
+                    and row > 1 and column > 1
+                    and left[row - 1] == right[column - 2]
+                    and left[row - 2] == right[column - 1]):
+                value = min(value, previous_previous[column - 2] + 1)
+            current.append(value)
+        previous_previous, previous = previous, current
+    return previous[-1]
+
+
+def _auto_fuzziness(term: str) -> int:
+    """ES 的 ``AUTO``：≤2 字符 0，3–5 字符 1，>5 字符 2。"""
+    if len(term) <= 2:
+        return 0
+    if len(term) <= 5:
+        return 1
+    return 2
+
+
+def _explicit_fuzziness(spec) -> int | None:
+    """把显式 ``fuzziness`` 规整成 0/1/2；``None``/``AUTO`` 返回 ``None``（要词项长度）。"""
+    if spec is None:
+        return None
+    if isinstance(spec, bool):
+        raise QueryError(f"[fuzzy] invalid fuzziness [{spec!r}]")
+    if isinstance(spec, str):
+        text = spec.strip()
+        if text.upper() == "AUTO":
+            return None
+        if not text.lstrip("+-").isdigit():
+            raise QueryError(f"[fuzzy] invalid fuzziness [{spec!r}]")
+        spec = int(text)
+    if isinstance(spec, float):
+        if not spec.is_integer():
+            raise QueryError(f"[fuzzy] invalid fuzziness [{spec!r}]")
+        spec = int(spec)
+    if not isinstance(spec, int):
+        raise QueryError(f"[fuzzy] invalid fuzziness [{spec!r}]")
+    if spec < 0 or spec > 2:
+        raise QueryError(
+            f"[fuzzy] invalid fuzziness [{spec}], expected 0, 1, 2 or AUTO")
+    return spec
+
+
+def _fuzziness(spec, term: str) -> int:
+    explicit = _explicit_fuzziness(spec)
+    return _auto_fuzziness(term) if explicit is None else explicit
+
+
+def _prefix_length(spec) -> int:
+    if spec is None:
+        return 0
+    if isinstance(spec, bool):
+        raise QueryError(f"[fuzzy] invalid prefix_length [{spec!r}]")
+    try:
+        value = int(spec)
+    except (TypeError, ValueError) as exc:
+        raise QueryError(
+            f"[fuzzy] invalid prefix_length [{spec!r}]") from exc
+    if value < 0 or (isinstance(spec, float) and not spec.is_integer()):
+        raise QueryError(f"[fuzzy] invalid prefix_length [{spec!r}]")
+    return value
+
+
+def _fuzzy_term_matches(term: str, wanted: str, fuzziness: int,
+                        prefix_length: int, transpositions: bool) -> bool:
+    """单个词项是否在编辑距离内；``prefix_length`` 之前的字符必须完全相同。"""
+    if prefix_length:
+        if term == wanted:
+            return True
+        if len(term) < prefix_length or len(wanted) < prefix_length:
+            return False
+        if term[:prefix_length] != wanted[:prefix_length]:
+            return False
+        term = term[prefix_length:]
+        wanted = wanted[prefix_length:]
+    return _edit_distance(term, wanted,
+                          transpositions=transpositions) <= fuzziness
+
+
 # ---------------------------------------------------------------- query 派发
 
 
@@ -806,6 +913,130 @@ def _q_match_phrase(source, body, mapping) -> bool:
     return _match_phrase_field(source, field, text, slop, mapping)
 
 
+_FUZZY_PARAMS = frozenset({"value", "fuzziness", "prefix_length",
+                           "transpositions", "boost"})
+
+
+def _fuzzy_options(body) -> dict:
+    """解析并校验 ``fuzzy`` 的参数（与文档无关）；返回规整后的关键字。"""
+    field, spec = _single_field(body, "fuzzy")
+    if isinstance(spec, dict):
+        for key in spec:
+            if key not in _FUZZY_PARAMS:
+                raise QueryError(f"[fuzzy] unsupported parameter [{key}]")
+        if "value" not in spec:
+            raise QueryError(
+                f"[fuzzy] query malformed, missing value for [{field}]")
+        wanted = spec.get("value")
+        raw_fuzziness = spec.get("fuzziness")
+        prefix_length = _prefix_length(spec.get("prefix_length"))
+        transpositions = spec.get("transpositions", False)
+        if not isinstance(transpositions, bool):
+            raise QueryError("[fuzzy] transpositions must be a boolean")
+    else:
+        wanted = spec
+        raw_fuzziness = None
+        prefix_length = 0
+        transpositions = False
+    if wanted is None:
+        raise QueryError(f"[fuzzy] query requires value for [{field}]")
+    _explicit_fuzziness(raw_fuzziness)
+    return {"field": field, "value": wanted, "fuzziness": raw_fuzziness,
+            "prefix_length": prefix_length, "transpositions": transpositions}
+
+
+def _q_fuzzy(source, body, mapping) -> bool:
+    """``fuzzy``：词项级编辑距离。``text`` 字段按 ``tokens()`` 词项比较（查询也折成词项），
+    ``keyword`` 整串比较、区分大小写。"""
+    options = _fuzzy_options(body)
+    field = options["field"]
+    ftype = field_type(mapping, field)
+    if ftype in NUMBER_TYPES or ftype in BOOL_TYPES or ftype in DATE_TYPES:
+        raise QueryError(
+            f"[fuzzy] query is not supported on [{ftype}] field [{field}]")
+    text = _query_text(options["value"])
+    if ftype in KEYWORD_TYPES:
+        terms = [str(value) for value in _raw_values(source, field)]
+        wanted_term = text
+    else:
+        terms = []
+        for value in _raw_values(source, field):
+            terms.extend(analyze.tokens(str(value)))
+        wanted_term = analyze.fold(text)
+    if not wanted_term:
+        return False
+    fuzziness = _fuzziness(options["fuzziness"], wanted_term)
+    return any(_fuzzy_term_matches(term, wanted_term, fuzziness,
+                                   options["prefix_length"],
+                                   options["transpositions"])
+               for term in terms)
+
+
+_MATCH_BOOL_PREFIX_PARAMS = frozenset({"query", "operator",
+                                       "minimum_should_match", "boost"})
+
+
+def _match_bool_prefix_options(body) -> dict:
+    """解析并校验 ``match_bool_prefix`` 的参数（与文档无关）。"""
+    field, spec = _single_field(body, "match_bool_prefix")
+    if isinstance(spec, dict):
+        for key in spec:
+            if key not in _MATCH_BOOL_PREFIX_PARAMS:
+                raise QueryError(
+                    f"[match_bool_prefix] unsupported parameter [{key}]")
+        if "query" not in spec:
+            raise QueryError(
+                "[match_bool_prefix] query malformed, missing query")
+        text = spec.get("query")
+        operator = str(spec.get("operator", "or")).strip().lower()
+        msm = spec.get("minimum_should_match")
+    else:
+        text = spec
+        operator = "or"
+        msm = None
+    if operator not in ("and", "or"):
+        raise QueryError(f"[match_bool_prefix] invalid operator [{operator}]")
+    _min_should_match(msm, 1)  # 只校验形态；真正的分母是用例里的词项数
+    return {"field": field, "text": text, "operator": operator, "msm": msm}
+
+
+def _q_match_bool_prefix(source, body, mapping) -> bool:
+    """``match_bool_prefix``：最后一个词项按前缀，其余词项按精确词项。"""
+    options = _match_bool_prefix_options(body)
+    field = options["field"]
+    text = options["text"]
+    operator = options["operator"]
+    msm = options["msm"]
+    ftype = field_type(mapping, field)
+    if ftype in NUMBER_TYPES or ftype in BOOL_TYPES or ftype in DATE_TYPES:
+        raise QueryError(
+            f"[match_bool_prefix] query is not supported on [{ftype}] "
+            f"field [{field}]")
+    values = _raw_values(source, field)
+    if not values:
+        return False
+    if ftype in KEYWORD_TYPES:
+        prefix = _query_text(text)
+        return bool(prefix) and any(str(value).startswith(prefix)
+                                    for value in values)
+    wanted = analyze.tokens(_query_text(text))
+    if not wanted:
+        return False
+    field_tokens: set[str] = set()
+    for value in values:
+        field_tokens.update(analyze.tokens(str(value)))
+    prefix = wanted[-1]
+    hits = sum(1 for term in wanted[:-1] if term in field_tokens)
+    hits += int(any(term.startswith(prefix) for term in field_tokens))
+    if msm is not None:
+        required = _min_should_match(msm, len(wanted))
+    else:
+        required = len(wanted) if operator == "and" else 1
+    if required <= 0:
+        return True
+    return hits >= required
+
+
 def _q_multi_match(source, body, mapping) -> bool:
     if not isinstance(body, dict):
         raise QueryError("[multi_match] query malformed")
@@ -899,6 +1130,8 @@ _QUERY_HANDLERS = {
     "regexp": _q_regexp,
     "match": _q_match,
     "match_phrase": _q_match_phrase,
+    "match_bool_prefix": _q_match_bool_prefix,
+    "fuzzy": _q_fuzzy,
     "multi_match": _q_multi_match,
     "query_string": _q_query_string,
     "constant_score": _q_constant_score,
@@ -1007,6 +1240,28 @@ def _plan_multi_match(body) -> str | None:
     return None
 
 
+def _plan_match_bool_prefix(body) -> str | None:
+    """最后一个词项用前缀（``term*``），其余词项用精确词项；OR/AND 均为安全放大。"""
+    options = _match_bool_prefix_options(body)
+    tokens = _unique_tokens(options["text"])
+    if not tokens:
+        return None
+    msm = options["msm"]
+    if msm is not None:
+        required = _min_should_match(msm, len(tokens))
+    elif options["operator"] == "and":
+        required = len(tokens)
+    else:
+        required = 1
+    if required <= 0:
+        return None
+    plans = [_fts_quote(term) for term in tokens[:-1]]
+    plans.append(tokens[-1] + "*")
+    if required >= len(plans):
+        return " AND ".join(plans)
+    return " OR ".join(plans)
+
+
 def _plan_prefix(body) -> str | None:
     field, spec = _single_field(body, "prefix")
     wanted = spec.get("value") if isinstance(spec, dict) else spec
@@ -1056,12 +1311,17 @@ def _plan(q) -> str | None:
         return None
     if kind in ("term", "terms", "ids", "exists", "range", "wildcard", "regexp"):
         return None
+    if kind == "fuzzy":
+        _fuzzy_options(body)  # 参数/取值先校验：空索引也要报错
+        return None
     if kind == "prefix":
         return _plan_prefix(body)
     if kind == "match":
         return _plan_match(body)
     if kind == "match_phrase":
         return _plan_match_phrase(body)
+    if kind == "match_bool_prefix":
+        return _plan_match_bool_prefix(body)
     if kind == "multi_match":
         return _plan_multi_match(body)
     if kind == "query_string":
@@ -1119,7 +1379,8 @@ def _plan_fields_safe(q, mapping: dict) -> bool:
     if len(q) != 1:
         return True  # 让 _plan 抛 QueryError
     kind, body = next(iter(q.items()))
-    if kind in ("match", "match_phrase", "prefix"):
+    if kind in ("match", "match_phrase", "match_bool_prefix", "prefix",
+                "fuzzy"):
         try:
             field, _ = _single_field(body, kind)
         except QueryError:
@@ -1597,6 +1858,308 @@ def _bucket_display(value, key: tuple, ftype: str | None):
     return key[1]
 
 
+#: 单次聚合最多生成的桶数（对齐真实 ES 的 ``search.max_buckets`` 默认值）
+_MAX_AGG_BUCKETS = 65536
+#: 所有聚合都允许出现的公共键（不算参数）
+_AGG_META_KEYS = frozenset({"aggs", "aggregations", "meta"})
+
+
+def _agg_body(spec: dict, kind: str) -> dict:
+    body = spec.get(kind)
+    if not isinstance(body, dict):
+        raise QueryError(f"[{kind}] aggregation malformed")
+    return body
+
+
+def _reject_agg_params(body: dict, allowed: frozenset, name: str) -> None:
+    """未实现的聚合参数必须显式报错，不得静默忽略。"""
+    for key in body:
+        if key not in allowed and key not in _AGG_META_KEYS:
+            raise QueryError(f"[{name}] unsupported parameter [{key}]")
+
+
+def _agg_int(body: dict, key: str, default: int, name: str) -> int:
+    if key not in body or body[key] is None:
+        return default
+    value = body[key]
+    if isinstance(value, bool):
+        raise QueryError(f"[{name}] invalid {key} [{value!r}]")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise QueryError(f"[{name}] invalid {key} [{value!r}]") from exc
+    if isinstance(value, float) and not value.is_integer():
+        raise QueryError(f"[{name}] invalid {key} [{value!r}]")
+    if number < 0:
+        raise QueryError(f"[{name}] invalid {key} [{value!r}]")
+    return number
+
+
+def _agg_positive_number(body: dict, key: str, name: str) -> float:
+    value = body.get(key)
+    number = _as_number(value)
+    if number is None or number <= 0:
+        raise QueryError(f"[{name}] invalid {key} [{value!r}]")
+    return number
+
+
+def _agg_offset(body: dict, name: str) -> float:
+    value = body.get("offset", 0)
+    number = _as_number(value)
+    if number is None:
+        raise QueryError(f"[{name}] invalid offset [{value!r}]")
+    return number
+
+
+def _clean_number(value: float) -> float | int:
+    """收掉二进制浮点误差（``0.30000000000000004`` → ``0.3``）；整数值回 ``int``。"""
+    cleaned = round(float(value), 10)
+    return int(cleaned) if cleaned.is_integer() else cleaned
+
+
+_HISTOGRAM_PARAMS = frozenset({"field", "interval", "min_doc_count", "offset"})
+
+
+def _histogram_key(value: float, interval: float, offset: float) -> float:
+    return _clean_number(offset + math.floor((value - offset) / interval) * interval)
+
+
+def _agg_histogram(docs, spec, mapping) -> dict:
+    """数值分桶：``interval`` 必填，``offset``/``min_doc_count`` 可选。"""
+    body = _agg_body(spec, "histogram")
+    _reject_agg_params(body, _HISTOGRAM_PARAMS, "histogram")
+    field = _agg_field(body, "histogram")
+    ftype = field_type(mapping, field)
+    if ftype is not None and ftype not in NUMBER_TYPES:
+        raise QueryError(f"[histogram] aggregation requires a numeric field, "
+                         f"got [{ftype}] for [{field}]")
+    interval = _agg_positive_number(body, "interval", "histogram")
+    offset = _agg_offset(body, "histogram")
+    if offset < 0 or offset >= interval:
+        raise QueryError(f"[histogram] offset must be in [0, interval), "
+                         f"got [{offset:g}] with interval [{interval:g}]")
+    min_doc_count = _agg_int(body, "min_doc_count", 0, "histogram")
+    sub_aggs = _sub_aggs(spec)
+
+    buckets: dict[float, dict] = {}
+    for doc in docs or []:
+        source = _hit_source(doc)
+        seen: set[float] = set()
+        for value in _raw_values(source, field):
+            number = _as_number(value)
+            if number is None:
+                continue
+            key = _histogram_key(number, interval, offset)
+            if key in seen:
+                continue  # 同一文档内重复值只计一次
+            seen.add(key)
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = {"key": key, "doc_count": 0, "docs": []}
+                buckets[key] = bucket
+            bucket["doc_count"] += 1
+            bucket["docs"].append(source)
+
+    # ES 的 histogram 默认 min_doc_count=0：在最小/最大桶之间补空桶
+    if buckets and min_doc_count == 0:
+        low, high = min(buckets), max(buckets)
+        span = int(round((high - low) / interval))
+        if span + 1 > _MAX_AGG_BUCKETS:
+            raise QueryError(f"[histogram] too many buckets [{span + 1}], "
+                             f"max {_MAX_AGG_BUCKETS}")
+        for step in range(1, span):
+            key = _clean_number(low + step * interval)
+            buckets.setdefault(key, {"key": key, "doc_count": 0, "docs": []})
+
+    out = []
+    for key in sorted(buckets):
+        bucket = buckets[key]
+        if bucket["doc_count"] < min_doc_count:
+            continue
+        item = {"key": key, "doc_count": bucket["doc_count"]}
+        if sub_aggs:
+            item.update(aggregate(bucket["docs"], sub_aggs, mapping))
+        out.append(item)
+    return {"buckets": out}
+
+
+_CALENDAR_UNITS = {
+    "minute": "minute", "1m": "minute",
+    "hour": "hour", "1h": "hour",
+    "day": "day", "1d": "day",
+    "week": "week", "1w": "week",
+    "month": "month", "1M": "month",
+    "quarter": "quarter", "1q": "quarter",
+    "year": "year", "1y": "year",
+}
+_FIXED_INTERVAL_RE = re.compile(r"^([1-9]\d*)(ms|s|m|h|d)$")
+_FIXED_INTERVAL_MS = {"ms": 1, "s": 1000, "m": 60000,
+                      "h": 3600000, "d": 86400000}
+
+
+def _calendar_unit(value) -> str:
+    unit = _CALENDAR_UNITS.get(str(value))
+    if unit is None:
+        raise QueryError(f"[date_histogram] invalid calendar_interval [{value!r}], "
+                         "expected minute/hour/day/week/month/quarter/year")
+    return unit
+
+
+def _fixed_interval(value) -> int:
+    match = _FIXED_INTERVAL_RE.match(str(value))
+    if not match:
+        raise QueryError(f"[date_histogram] invalid fixed_interval [{value!r}], "
+                         "expected e.g. 30s, 5m, 1h, 7d")
+    return int(match.group(1)) * _FIXED_INTERVAL_MS[match.group(2)]
+
+
+def _calendar_start(moment: datetime, unit: str) -> datetime:
+    if unit == "minute":
+        return moment.replace(second=0, microsecond=0)
+    if unit == "hour":
+        return moment.replace(minute=0, second=0, microsecond=0)
+    if unit == "day":
+        return moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    if unit == "week":
+        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        return start - timedelta(days=start.weekday())
+    if unit == "month":
+        return moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if unit == "quarter":
+        month = ((moment.month - 1) // 3) * 3 + 1
+        return moment.replace(month=month, day=1, hour=0, minute=0,
+                              second=0, microsecond=0)
+    return moment.replace(month=1, day=1, hour=0, minute=0, second=0,
+                          microsecond=0)
+
+
+def _calendar_next(moment: datetime, unit: str) -> datetime:
+    if unit == "minute":
+        return moment + timedelta(minutes=1)
+    if unit == "hour":
+        return moment + timedelta(hours=1)
+    if unit == "day":
+        return moment + timedelta(days=1)
+    if unit == "week":
+        return moment + timedelta(days=7)
+    months = {"month": 1, "quarter": 3, "year": 12}[unit]
+    month = moment.month - 1 + months
+    return moment.replace(year=moment.year + month // 12,
+                          month=month % 12 + 1)
+
+
+#: epoch 参照点；不用 ``datetime.fromtimestamp``——Windows 上负时间戳会抛 OSError
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _utc(seconds: float) -> datetime:
+    """epoch 秒 → UTC ``datetime``（跨平台，负值也安全）。"""
+    return _EPOCH + timedelta(seconds=seconds)
+
+
+def _epoch_seconds(moment: datetime) -> float:
+    return (moment - _EPOCH).total_seconds()
+
+
+def _date_bucket_key(stamp: float, calendar: str | None,
+                     fixed: int | None) -> int:
+    if calendar is not None:
+        start = _calendar_start(_utc(stamp), calendar)
+        return int(_epoch_seconds(start)) * 1000
+    millis = int(math.floor(stamp * 1000))
+    return (millis // fixed) * fixed  # type: ignore[operator]
+
+
+def _date_key_string(key: int) -> str:
+    moment = _utc(key / 1000)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{key % 1000:03d}Z"
+
+
+_DATE_HISTOGRAM_PARAMS = frozenset({"field", "calendar_interval",
+                                    "fixed_interval", "min_doc_count",
+                                    "time_zone"})
+
+
+def _agg_date_histogram(docs, spec, mapping) -> dict:
+    """日期分桶：``calendar_interval`` / ``fixed_interval`` 二选一，只按 UTC。"""
+    body = _agg_body(spec, "date_histogram")
+    _reject_agg_params(body, _DATE_HISTOGRAM_PARAMS, "date_histogram")
+    field = _agg_field(body, "date_histogram")
+    ftype = field_type(mapping, field)
+    if ftype is not None and ftype not in DATE_TYPES:
+        raise QueryError(f"[date_histogram] aggregation requires a date field, "
+                         f"got [{ftype}] for [{field}]")
+    calendar = body.get("calendar_interval")
+    fixed = body.get("fixed_interval")
+    if (calendar is None) == (fixed is None):
+        raise QueryError("[date_histogram] aggregation requires exactly one of "
+                         "calendar_interval or fixed_interval")
+    calendar_unit = _calendar_unit(calendar) if calendar is not None else None
+    fixed_ms = _fixed_interval(fixed) if fixed is not None else None
+    time_zone = body.get("time_zone")
+    if time_zone is not None and str(time_zone).strip().upper() not in (
+            "UTC", "Z", "+00:00", "-00:00"):
+        raise QueryError(f"[date_histogram] unsupported time_zone [{time_zone!r}], "
+                         "only UTC is supported")
+    min_doc_count = _agg_int(body, "min_doc_count", 0, "date_histogram")
+    sub_aggs = _sub_aggs(spec)
+
+    buckets: dict[int, dict] = {}
+    for doc in docs or []:
+        source = _hit_source(doc)
+        seen: set[int] = set()
+        for value in _raw_values(source, field):
+            stamp = _parse_date(value)
+            if stamp is None:
+                continue
+            key = _date_bucket_key(stamp, calendar_unit, fixed_ms)
+            if key in seen:
+                continue
+            seen.add(key)
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = {"key": key, "doc_count": 0, "docs": []}
+                buckets[key] = bucket
+            bucket["doc_count"] += 1
+            bucket["docs"].append(source)
+
+    if buckets and min_doc_count == 0:
+        low, high = min(buckets), max(buckets)
+        if calendar_unit is not None:
+            cursor = _calendar_next(_utc(low / 1000), calendar_unit)
+            count = 1
+            while True:
+                key = int(_epoch_seconds(cursor)) * 1000
+                if key >= high:
+                    break
+                buckets.setdefault(key, {"key": key, "doc_count": 0, "docs": []})
+                cursor = _calendar_next(cursor, calendar_unit)
+                count += 1
+                if count >= _MAX_AGG_BUCKETS:
+                    raise QueryError("[date_histogram] too many buckets, "
+                                     f"max {_MAX_AGG_BUCKETS}")
+        else:
+            span = (high - low) // fixed_ms  # type: ignore[operator]
+            if span + 1 > _MAX_AGG_BUCKETS:
+                raise QueryError(f"[date_histogram] too many buckets [{span + 1}], "
+                                 f"max {_MAX_AGG_BUCKETS}")
+            for step in range(1, span):
+                key = low + step * fixed_ms  # type: ignore[operator]
+                buckets.setdefault(key, {"key": key, "doc_count": 0, "docs": []})
+
+    out = []
+    for key in sorted(buckets):
+        bucket = buckets[key]
+        if bucket["doc_count"] < min_doc_count:
+            continue
+        item = {"key": key, "key_as_string": _date_key_string(key),
+                "doc_count": bucket["doc_count"]}
+        if sub_aggs:
+            item.update(aggregate(bucket["docs"], sub_aggs, mapping))
+        out.append(item)
+    return {"buckets": out}
+
+
 def _agg_stats(docs, spec, mapping) -> dict:
     body = spec["stats"]
     field = _agg_field(body, "stats")
@@ -1648,7 +2211,8 @@ _AGG_NUMERIC_MODES = {
 
 
 def aggregate(docs: list[dict], aggs: dict, mapping: dict) -> dict:
-    """在文档集合上算聚合（terms 含子聚合/order/min_doc_count，另支持 stats 等）。"""
+    """在文档集合上算聚合（terms 含子聚合/order/min_doc_count；另支持 stats、
+    histogram、date_histogram 等）。"""
     if not aggs:
         return {}
     if not isinstance(aggs, dict):
@@ -1663,6 +2227,10 @@ def aggregate(docs: list[dict], aggs: dict, mapping: dict) -> dict:
             out[name] = _agg_terms(documents, spec, mapping)
         elif kind == "stats":
             out[name] = _agg_stats(documents, spec, mapping)
+        elif kind == "histogram":
+            out[name] = _agg_histogram(documents, spec, mapping)
+        elif kind == "date_histogram":
+            out[name] = _agg_date_histogram(documents, spec, mapping)
         elif kind in _AGG_NUMERIC_MODES:
             out[name] = _agg_value(documents, spec, mapping, name,
                                    _AGG_NUMERIC_MODES[kind])

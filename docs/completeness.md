@@ -15,7 +15,7 @@
 |---|---|---:|---:|---|
 | Redis | full | 106 | 34 | 136 命令；无 Lua/消费组/集群/ACL |
 | MongoDB | full | 464 | 33 | 38 命令；无多文档事务/Change Streams |
-| Elasticsearch | full | 402 | 26 | 52 路由；单节点，无 scroll/PIT/nested/geo |
+| Elasticsearch | full | 456 | 26 | 52 路由；18 类 query、10 种聚合；单节点，无 scroll/PIT/nested/geo |
 | Neo4j | full | 768 | 36 | Bolt 5.0 + Cypher 子集；无多库/集群/LOAD CSV |
 | PostgreSQL (pgwire) | full | 71 | 32 | wire 3.0 + 单库；支持模式/表/视图；控制台只读 SQL |
 | MySQL 5.7 | partial | 56 | 21 | 5.7 native 认证、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |

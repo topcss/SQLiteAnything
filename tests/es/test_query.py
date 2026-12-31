@@ -291,6 +291,156 @@ class TestMatchPhrase(unittest.TestCase):
         self.assertFalse(match({"match_phrase": {"missing": "x"}}))
 
 
+class TestFuzzy(unittest.TestCase):
+    def test_fuzzy_matches_one_edit(self):
+        self.assertTrue(match({"fuzzy": {"body": {"value": "sqllite",
+                                                    "fuzziness": 1}}}))
+        self.assertFalse(match({"fuzzy": {"body": {"value": "sqllite",
+                                                     "fuzziness": 0}}}))
+
+    def test_fuzzy_auto_uses_term_length(self):
+        # len=2 -> AUTO(0)，改 1 个字符不应命中
+        self.assertFalse(match({"fuzzy": {"tags": "dc"}}))
+        self.assertTrue(match({"fuzzy": {"tags": {"value": "dc",
+                                                   "fuzziness": 1}}}))
+        # len=7 -> AUTO(2)，两个编辑也能命中
+        self.assertTrue(match({"fuzzy": {"body": "sqllitte"}}))
+
+    def test_fuzzy_prefix_length_is_exact(self):
+        self.assertTrue(match({"fuzzy": {"body": {"value": "sqllite",
+                                                     "fuzziness": 1,
+                                                     "prefix_length": 2}}}))
+        self.assertFalse(match({"fuzzy": {"body": {"value": "xqlite",
+                                                     "fuzziness": 1,
+                                                     "prefix_length": 1}}}))
+
+    def test_fuzzy_transpositions(self):
+        plain = {"fuzzy": {"body": {"value": "sqilte", "fuzziness": 1}}}
+        swapped = {"fuzzy": {"body": {"value": "sqilte", "fuzziness": 1,
+                                         "transpositions": True}}}
+        self.assertFalse(match(plain))
+        self.assertTrue(match(swapped))
+
+    def test_fuzzy_keyword_is_whole_and_case_sensitive(self):
+        self.assertTrue(match({"fuzzy": {"tags": {"value": "dbb",
+                                                    "fuzziness": 1}}}))
+        self.assertFalse(match({"fuzzy": {"tags": {"value": "DB",
+                                                     "fuzziness": 1}}}))
+
+    def test_fuzzy_boost_accepted_and_missing_field(self):
+        self.assertTrue(match({"fuzzy": {"body": {"value": "sqllite",
+                                                    "boost": 2.0}}}))
+        self.assertFalse(match({"fuzzy": {"missing": "abc"}}))
+        self.assertFalse(match({"fuzzy": {"body": {"value": ""}}}))
+
+    def test_fuzzy_auto_boundaries_and_numeric_forms(self):
+        # 4 字符词项 AUTO=1：两处编辑不命中，显式 2 才命中
+        self.assertFalse(match({"fuzzy": {"tags": {"value": "dqbb"}}}))
+        self.assertTrue(match({"fuzzy": {"tags": {"value": "dqbb",
+                                                       "fuzziness": "2"}}}))
+        self.assertTrue(match({"fuzzy": {"tags": {"value": "dqbb",
+                                                       "fuzziness": 2.0}}}))
+        self.assertTrue(match({"fuzzy": {"tags": {"value": "dbb",
+                                                       "fuzziness": "AUTO"}}}))
+
+    def test_fuzzy_prefix_length_longer_than_term(self):
+        # prefix_length 超过任一字符串长度 → 不可能命中
+        self.assertFalse(match({"fuzzy": {"body": {"value": "sqllite",
+                                                       "fuzziness": 2,
+                                                       "prefix_length": 7}}}))
+        self.assertTrue(match({"fuzzy": {"body": {"value": "sqlit",
+                                                       "fuzziness": 1,
+                                                       "prefix_length": 3}}}))
+
+    def test_fuzzy_text_folds_case_and_nested_field(self):
+        self.assertTrue(match({"fuzzy": {"nested.inner": {
+            "value": "NESTD", "fuzziness": 1}}}))
+        self.assertTrue(match({"fuzzy": {"body": {"value": "SQLITE",
+                                                    "fuzziness": 1}}}))
+
+    def test_fuzzy_errors(self):
+        cases = [
+            {"fuzzy": {"body": {"fuzziness": 1}}},
+            {"fuzzy": {"body": {"value": "x", "fuzziness": 3}}},
+            {"fuzzy": {"body": {"value": "x", "fuzziness": -1}}},
+            {"fuzzy": {"body": {"value": "x", "fuzziness": 2.5}}},
+            {"fuzzy": {"body": {"value": "x", "fuzziness": "AUTOX"}}},
+            {"fuzzy": {"body": {"value": "x", "prefix_length": -1}}},
+            {"fuzzy": {"body": {"value": "x", "prefix_length": 1.5}}},
+            {"fuzzy": {"body": {"value": "x", "transpositions": "yes"}}},
+            {"fuzzy": {"body": {"value": "x", "transpositions": 1}}},
+            {"fuzzy": {"body": {"value": "x", "max_expansions": 10}}},
+            {"fuzzy": {"views": {"value": 42}}},
+            {"fuzzy": {"published": {"value": "2026-01-01"}}},
+        ]
+        for dsl in cases:
+            raises(self, query.QueryError, match, dsl)
+
+
+class TestMatchBoolPrefix(unittest.TestCase):
+    def test_last_token_is_prefix(self):
+        self.assertTrue(match({"match_bool_prefix": {"body": "sql"}}))
+        self.assertTrue(match({"match_bool_prefix": {"body": "sq"}}))
+        self.assertFalse(match({"match_bool_prefix": {"body": "zzz"}}))
+
+    def test_earlier_tokens_are_exact(self):
+        # 默认 OR：最后词项的前缀命中就够了（前面词项拼错不影响）
+        self.assertTrue(match({"match_bool_prefix": {"body": "sqlite back"}}))
+        self.assertTrue(match({"match_bool_prefix": {"body": "sqllite back"}}))
+        # 前面词项按精确词项比较：不模糊、不前缀，要求全部命中时就不成立
+        self.assertFalse(match({"match_bool_prefix": {
+            "body": {"query": "sqllite back", "operator": "and"}}}))
+        self.assertFalse(match({"match_bool_prefix": {
+            "body": {"query": "sqli backup", "operator": "and"}}}))
+        self.assertTrue(match({"match_bool_prefix": {
+            "body": {"query": "sqlite backup", "operator": "and"}}}))
+
+    def test_empty_query_and_single_token(self):
+        self.assertFalse(match({"match_bool_prefix": {"body": ""}}))
+        self.assertFalse(match({"match_bool_prefix": {"body": "   "}}))
+        self.assertTrue(match({"match_bool_prefix": {
+            "body": {"query": "sqlite", "operator": "and"}}}))
+        self.assertTrue(match({"match_bool_prefix": {"body": "sqli"}}))
+
+    def test_minimum_should_match_overrides_operator(self):
+        self.assertTrue(match({"match_bool_prefix": {"body": {
+            "query": "sqlite zzz bbb", "operator": "and",
+            "minimum_should_match": "50%"}}}))
+
+    def test_operator_and_and_minimum_should_match(self):
+        self.assertTrue(match({"match_bool_prefix": {"body": "sqlite zzz"}}))
+        self.assertFalse(match({"match_bool_prefix": {
+            "body": {"query": "sqlite zzz", "operator": "and"}}}))
+        self.assertTrue(match({"match_bool_prefix": {
+            "body": {"query": "sqlite backup zzz",
+                     "minimum_should_match": 2}}}))
+        self.assertFalse(match({"match_bool_prefix": {
+            "body": {"query": "sqlite backup zzz",
+                     "minimum_should_match": 3}}}))
+
+    def test_keyword_whole_prefix(self):
+        self.assertTrue(match({"match_bool_prefix": {"tags": "sq"}}))
+        self.assertFalse(match({"match_bool_prefix": {"tags": "sqL"}}))
+
+    def test_cjk_tokens(self):
+        self.assertTrue(match({"match_bool_prefix": {"title": "备份"}}))
+        self.assertTrue(match({"match_bool_prefix": {"title": "备"}}))
+        self.assertFalse(match({"match_bool_prefix": {"title": "补"}}))
+
+    def test_errors(self):
+        cases = [
+            {"match_bool_prefix": {"body": {"operator": "and"}}},
+            {"match_bool_prefix": {"body": {"query": "x", "operator": "xor"}}},
+            {"match_bool_prefix": {"body": {"query": "x", "max_expansions": 1}}},
+            {"match_bool_prefix": {"body": {"query": "x",
+                                              "fuzziness": 1}}},
+            {"match_bool_prefix": {"views": "4"}},
+            {"match_bool_prefix": {"published": "2026"}},
+        ]
+        for dsl in cases:
+            raises(self, query.QueryError, match, dsl)
+
+
 class TestMultiMatch(unittest.TestCase):
     def test_multi_match_fields(self):
         self.assertTrue(match({"multi_match": {"query": "备份",
@@ -733,6 +883,279 @@ class TestAggregate(unittest.TestCase):
                {"x": {"terms": {}}}, MAPPING)
 
 
+class TestHistogramAggregation(unittest.TestCase):
+    DOCS = [{"views": 10}, {"views": 20}, {"views": 30},
+            {"views": 45}, {"views": 55}]
+
+    def buckets(self, aggs, docs=None):
+        result = query.aggregate(self.DOCS if docs is None else docs, aggs, MAPPING)
+        return result["by_views"]["buckets"]
+
+    def test_interval_buckets_are_lower_bounds(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 20}}})
+        self.assertEqual([(item["key"], item["doc_count"]) for item in buckets],
+                         [(0.0, 1), (20.0, 2), (40.0, 2)])
+
+    def test_min_doc_count_default_fills_empty_buckets(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 10}}},
+            [{"views": 0}, {"views": 100}])
+        self.assertEqual(len(buckets), 11)
+        self.assertEqual(sum(item["doc_count"] for item in buckets), 2)
+        self.assertEqual(buckets[5]["doc_count"], 0)
+
+    def test_min_doc_count_one_drops_empty_buckets(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 10, "min_doc_count": 1}}},
+            [{"views": 0}, {"views": 100}])
+        self.assertEqual([item["key"] for item in buckets], [0.0, 100.0])
+
+    def test_offset_shifts_bucket_boundaries(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 10, "offset": 5}}},
+            [{"views": 10}, {"views": 14}, {"views": 15}])
+        self.assertEqual([(item["key"], item["doc_count"]) for item in buckets],
+                         [(5.0, 2), (15.0, 1)])
+
+    def test_array_values_dedupe_within_document(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 10}}},
+            [{"views": [10, 11, 20]}])
+        self.assertEqual([(item["key"], item["doc_count"]) for item in buckets],
+                         [(10.0, 1), (20.0, 1)])
+
+    def test_sub_aggregation(self):
+        docs = [{"views": 10, "ratio": 1.0}, {"views": 12, "ratio": 3.0}]
+        buckets = self.buckets(
+            {"by_views": {"histogram": {"field": "views", "interval": 10},
+                           "aggs": {"avg_ratio": {"avg": {"field": "ratio"}}}}},
+            docs)
+        self.assertEqual(buckets[0]["doc_count"], 2)
+        self.assertAlmostEqual(buckets[0]["avg_ratio"]["value"], 2.0)
+
+    def test_min_doc_count_above_one(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 20, "min_doc_count": 2}}})
+        self.assertEqual([(item["key"], item["doc_count"]) for item in buckets],
+                         [(20, 2), (40, 2)])
+
+    def test_float_interval_on_ratio_field(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "ratio", "interval": 0.5}}},
+            [{"ratio": 0.5}, {"ratio": 0.7}, {"ratio": 1.2}])
+        self.assertEqual([(item["key"], item["doc_count"]) for item in buckets],
+                         [(0.5, 2), (1.0, 1)])
+
+    def test_string_interval_and_int_keys(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": "20"}}})
+        self.assertEqual([item["key"] for item in buckets], [0, 20, 40])
+        self.assertIsInstance(buckets[0]["key"], int)
+
+    def test_missing_and_non_numeric_values(self):
+        buckets = self.buckets({"by_views": {"histogram": {
+            "field": "views", "interval": 10}}},
+            [{"title": "no views"}, {"views": None}, {"views": "abc"}])
+        self.assertEqual(buckets, [])
+
+    def test_too_many_buckets_errors(self):
+        raises(self, query.QueryError, query.aggregate,
+               [{"views": 0}, {"views": 700000}],
+               {"by_views": {"histogram": {"field": "views", "interval": 10}}},
+               MAPPING)
+
+    def test_errors(self):
+        cases = [
+            {"by_views": {"histogram": {"interval": 10}}},
+            {"by_views": {"histogram": {"field": "views"}}},
+            {"by_views": {"histogram": {"field": "views", "interval": 0}}},
+            {"by_views": {"histogram": {"field": "views", "interval": -5}}},
+            {"by_views": {"histogram": {"field": "views", "interval": "ten"}}},
+            {"by_views": {"histogram": {"field": "views", "interval": 10,
+                                          "offset": -5}}},
+            {"by_views": {"histogram": {"field": "views", "interval": 10,
+                                          "offset": 10}}},
+            {"by_views": {"histogram": {"field": "views", "interval": 10,
+                                          "min_doc_count": -1}}},
+            {"by_views": {"histogram": {"field": "views", "interval": 10,
+                                          "extended_bounds": {"min": 0}}}},
+            {"by_views": {"histogram": {"field": "views", "interval": 10,
+                                          "hard_bounds": {"min": 0}}}},
+            {"by_views": {"histogram": {"field": "title", "interval": 10}}},
+        ]
+        for aggs in cases:
+            raises(self, query.QueryError, query.aggregate, self.DOCS, aggs, MAPPING)
+
+
+class TestDateHistogramAggregation(unittest.TestCase):
+    DOCS = [{"_id": "1", "published": "2026-01-05T10:00:00Z"},
+            {"_id": "2", "published": "2026-01-20T00:00:00Z"},
+            {"_id": "3", "published": "2026-02-01T00:00:00Z"},
+            {"_id": "4", "published": "2026-04-15T00:00:00Z"}]
+
+    def buckets(self, aggs, docs=None):
+        result = query.aggregate(self.DOCS if docs is None else docs, aggs, MAPPING)
+        return result["by_date"]["buckets"]
+
+    def test_calendar_month_default_fills_gap(self):
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "month"}}})
+        self.assertEqual([item["doc_count"] for item in buckets], [2, 1, 0, 1])
+        self.assertEqual([item["key_as_string"] for item in buckets],
+                         ["2026-01-01T00:00:00.000Z",
+                          "2026-02-01T00:00:00.000Z",
+                          "2026-03-01T00:00:00.000Z",
+                          "2026-04-01T00:00:00.000Z"])
+
+    def test_min_doc_count_drops_empty_buckets(self):
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "month",
+            "min_doc_count": 1}}})
+        self.assertEqual([item["doc_count"] for item in buckets], [2, 1, 1])
+
+    def test_calendar_day_and_alias(self):
+        # 默认 min_doc_count=0：首尾之间的空桶要补齐（与真实 ES 同口径）
+        filled = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "1d"}}})
+        self.assertGreater(len(filled), 4)
+        self.assertEqual(filled[0]["key_as_string"],
+                         "2026-01-05T00:00:00.000Z")
+        # min_doc_count=1 → 只留有文档的桶
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "1d",
+            "min_doc_count": 1}}})
+        self.assertEqual(len(buckets), 4)
+        self.assertEqual(buckets[0]["key_as_string"],
+                         "2026-01-05T00:00:00.000Z")
+
+    def test_fixed_interval_keeps_keys_on_epoch_grid(self):
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "fixed_interval": "1d",
+            "min_doc_count": 1}}})
+        self.assertEqual(len(buckets), 4)
+        day = 86400000
+        for item in buckets:
+            self.assertEqual(item["key"] % day, 0)
+
+    def test_quarter_and_year_buckets(self):
+        quarters = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "quarter",
+            "min_doc_count": 1}}})
+        self.assertEqual([item["key_as_string"] for item in quarters],
+                         ["2026-01-01T00:00:00.000Z",
+                          "2026-04-01T00:00:00.000Z"])
+        self.assertEqual([item["doc_count"] for item in quarters], [3, 1])
+        years = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "year"}}})
+        self.assertEqual([(item["key_as_string"], item["doc_count"])
+                          for item in years],
+                         [("2026-01-01T00:00:00.000Z", 4)])
+
+    def test_week_starts_on_monday(self):
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "week",
+            "min_doc_count": 1}}},
+            [{"published": "2026-01-01T12:00:00Z"}])
+        # 2026-01-01 是周四 → ISO 周从 2025-12-29（周一）开始
+        self.assertEqual(buckets[0]["key_as_string"],
+                         "2025-12-29T00:00:00.000Z")
+
+    def test_fixed_interval_seconds(self):
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "fixed_interval": "30s",
+            "min_doc_count": 1}}},
+            [{"published": "2026-01-05T10:00:10Z"},
+             {"published": "2026-01-05T10:00:45Z"}])
+        self.assertEqual([item["key_as_string"] for item in buckets],
+                         ["2026-01-05T10:00:00.000Z",
+                          "2026-01-05T10:00:30.000Z"])
+
+    def test_pre_epoch_dates(self):
+        # Windows 上 ``datetime.fromtimestamp`` 对负时间戳会抛 OSError，用例固定回到 pre-1970
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "year",
+            "min_doc_count": 1}}},
+            [{"published": "1960-01-01"}, {"published": "1961-06-01"}])
+        self.assertEqual([item["key_as_string"] for item in buckets],
+                         ["1960-01-01T00:00:00.000Z",
+                          "1961-01-01T00:00:00.000Z"])
+
+    def test_empty_and_unparseable_documents(self):
+        empty = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "month"}}}, [])
+        self.assertEqual(empty, [])
+        junk = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "month"}}},
+            [{"published": "not-a-date"}, {"published": None}])
+        self.assertEqual(junk, [])
+
+    def test_time_zone_aliases_accepted(self):
+        for zone in ("UTC", "Z", "+00:00"):
+            buckets = self.buckets({"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "time_zone": zone, "min_doc_count": 1}}},
+                [{"published": "2026-01-05T10:00:00Z"}])
+            self.assertEqual(buckets[0]["key_as_string"],
+                             "2026-01-01T00:00:00.000Z")
+
+    def test_too_many_calendar_buckets_errors(self):
+        raises(self, query.QueryError, query.aggregate,
+               [{"published": "1900-01-01"}, {"published": "2100-01-01"}],
+               {"by_date": {"date_histogram": {
+                   "field": "published", "calendar_interval": "day"}}}, MAPPING)
+
+    def test_epoch_numbers_and_utc_timezone(self):
+        buckets = self.buckets({"by_date": {"date_histogram": {
+            "field": "published", "calendar_interval": "month",
+            "time_zone": "UTC"}}},
+            [{"published": 1767225600}])
+        self.assertEqual(buckets[0]["key_as_string"],
+                         "2026-01-01T00:00:00.000Z")
+
+    def test_sub_aggregation(self):
+        buckets = self.buckets(
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "min_doc_count": 1},
+                "aggs": {"ids": {"value_count": {"field": "_id"}}}}})
+        self.assertEqual(buckets[0]["ids"]["value"], 2)
+
+    def test_errors(self):
+        cases = [
+            {"by_date": {"date_histogram": {"field": "published"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "fixed_interval": "1d"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "2d"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "fixed_interval": "1w"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "fixed_interval": "0s"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "time_zone": "Asia/Shanghai"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "second"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "fixed_interval": "1micros"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "format": "yyyy-MM"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "offset": "+1d"}}},
+            {"by_date": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "extended_bounds": {"min": "2026-01-01"}}}},
+            {"by_date": {"date_histogram": {
+                "field": "views", "calendar_interval": "month"}}},
+        ]
+        for aggs in cases:
+            raises(self, query.QueryError, query.aggregate, self.DOCS, aggs, MAPPING)
+
+
 # ---------------------------------------------------------------- 高亮
 
 
@@ -953,7 +1376,7 @@ def _random_docs(rng: random.Random, count: int = 6) -> list[dict]:
 
 
 def _random_query(rng: random.Random, pool: list[str]) -> dict:
-    field = rng.choice(["title", "body", "nested.inner"])
+    field = rng.choice(["title", "body", "nested.inner", "tags"])
 
     def pick() -> str:
         return rng.choice(pool) if pool else "zzz"
@@ -988,6 +1411,18 @@ def _random_query(rng: random.Random, pool: list[str]) -> dict:
         if rng.random() < 0.3:
             body["filter"] = [{"range": {"views": {"gte": 0}}}]
         return {"bool": body}
+    if kind < 0.9:
+        text = " ".join(pick() for _ in range(rng.randint(1, 3)))
+        if rng.random() < 0.5:
+            spec: dict = {"query": text}
+            if rng.random() < 0.4:
+                spec["operator"] = rng.choice(["and", "or"])
+            if rng.random() < 0.3:
+                spec["minimum_should_match"] = rng.choice([1, 2])
+            return {"match_bool_prefix": {field: spec}}
+        return {"fuzzy": {field: {"value": pick(),
+                                   "fuzziness": rng.choice([0, 1, 2]),
+                                   "prefix_length": rng.choice([0, 1])}}}
     if rng.random() < 0.5:
         return {"bool": {"should": [{"match": {"title": pick()}},
                                     {"match": {"body": pick()}}]}}
@@ -1005,6 +1440,10 @@ class TestFtsSuperset(unittest.TestCase):
         try:
             queries = [
                 {"match": {"title": "备份"}},
+                {"match_bool_prefix": {"title": "备份"}},
+                {"match_bool_prefix": {"title": "sqli"}},
+                {"match_bool_prefix": {"body": {"query": "backup and",
+                                                 "operator": "and"}}},
                 {"match_phrase": {"title": "备份"}},
                 {"match_phrase": {"body": "backup and"}},
                 {"match": {"body": {"query": "backup zzz", "operator": "or"}}},

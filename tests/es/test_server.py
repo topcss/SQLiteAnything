@@ -12,6 +12,13 @@ import unittest
 
 from tests.es.helper import EsTestServer
 
+try:  # 新增用例用 skipUnless 明确跳过；既有类保持原行为（缺包时 setUpClass 报错）
+    import elasticsearch
+except ImportError:  # pragma: no cover - 本机缺依赖时明确跳过
+    elasticsearch = None
+
+ES_CLIENT_MISSING = "缺少 elasticsearch 客户端（pip install elasticsearch）"
+
 def _json_body(response):
     """cat API 返回 TextApiResponse；content-type 是 json 时 body 已经是对象。"""
     body = response.body
@@ -20,6 +27,22 @@ def _json_body(response):
     if isinstance(body, str):
         return json.loads(body)
     return body
+
+
+def _bad_request():
+    """``elasticsearch.BadRequestError``（缺包时这两个类整体被 skipUnless 跳过）。"""
+    return elasticsearch.BadRequestError
+
+
+def _error_type(exc) -> str | None:
+    """从 ``ApiError`` 的响应体里取 ``error.type``。"""
+    body = getattr(exc, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        body = json.loads(bytes(body).decode("utf-8", "replace"))
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        return error.get("type")
+    return error if isinstance(error, str) else None
 
 
 DOCS = [
@@ -691,10 +714,20 @@ class TestErrors(EsCase):
 
     def test_unknown_query_clause(self):
         self.create()
-        status, body = self.srv.json("POST", "/notes/_search",
-                                     json.dumps({"query": {"fuzzy": {"body": "x"}}}))
+        for clause in ({"nested": {"path": "a", "query": {"match_all": {}}}},
+                       {"script_score": {"query": {"match_all": {}}}}):
+            status, body = self.srv.json("POST", "/notes/_search",
+                                         json.dumps({"query": clause}))
+            self.assertEqual(status, 400)
+            self.assertEqual(body["error"]["type"], "parsing_exception")
+
+    def test_query_error_carries_reason(self):
+        self.create()
+        status, body = self.srv.json("POST", "/notes/_search", json.dumps(
+            {"query": {"fuzzy": {"body": {"value": "x",
+                                           "max_expansions": 3}}}}))
         self.assertEqual(status, 400)
-        self.assertIn("error", body)
+        self.assertIn("max_expansions", body["error"]["reason"])
 
     def test_head_index(self):
         self.create("notes")
@@ -710,6 +743,146 @@ class TestErrors(EsCase):
         self.assertEqual(status, 200)
         status, _, _ = self.srv.request("HEAD", "/notes/_doc/nope")
         self.assertEqual(status, 404)
+
+
+@unittest.skipUnless(elasticsearch is not None, ES_CLIENT_MISSING)
+class TestQueryExtensions(EsCase):
+    """fuzzy / match_bool_prefix 经真客户端打 HTTP 链路（查询解析→语义→响应）。"""
+
+    def setUp(self):
+        super().setUp()
+        # 显式 mapping：tags 必须是 keyword，才能验证"整串、区分大小写"的 fuzzy 语义
+        self.create(mappings={"properties": {
+            "title": {"type": "text"},
+            "body": {"type": "text"},
+            "tags": {"type": "keyword"},
+            "views": {"type": "long"},
+            "published": {"type": "date"},
+        }})
+        self.seed()
+
+    def test_fuzzy_matches_typo(self):
+        response = self.es.search(index="notes", size=10, query={
+            "fuzzy": {"body": {"value": "sqllite", "fuzziness": 1}}})
+        # doc1/doc2/doc4 的 body 都含 sqlite
+        self.assertEqual(sorted(self.ids(response)), ["doc1", "doc2", "doc4"])
+
+        exact = self.es.search(index="notes", size=10, query={
+            "fuzzy": {"body": {"value": "sqllite", "fuzziness": 0}}})
+        self.assertEqual(self.ids(exact), [])
+
+    def test_fuzzy_on_keyword_and_prefix_length(self):
+        response = self.es.search(index="notes", size=10, query={
+            "fuzzy": {"tags": {"value": "cach", "fuzziness": 1}}})
+        self.assertEqual(sorted(self.ids(response)), ["doc4"])  # tags: ["redis", "cache"]
+
+        # tags 是 keyword：区分大小写，整串比较
+        case_mismatch = self.es.search(index="notes", size=10, query={
+            "fuzzy": {"tags": {"value": "CACH", "fuzziness": 1}}})
+        self.assertEqual(self.ids(case_mismatch), [])
+
+    def test_match_bool_prefix_search(self):
+        response = self.es.search(index="notes", size=10, query={
+            "match_bool_prefix": {"body": "back"}})
+        self.assertEqual(sorted(self.ids(response)), ["doc1", "doc3"])
+
+        keyword = self.es.search(index="notes", size=10, query={
+            "match_bool_prefix": {"tags": "sql"}})
+        self.assertEqual(sorted(self.ids(keyword)), ["doc1"])
+
+    def test_match_bool_prefix_operator_and(self):
+        response = self.es.search(index="notes", size=10, query={
+            "match_bool_prefix": {"body": {"query": "sqlite back",
+                                            "operator": "and"}}})
+        self.assertEqual(sorted(self.ids(response)), ["doc1"])
+
+    def test_aggregation_errors_are_400(self):
+        cases = [
+            ({"histogram": {"field": "views"}}, "histogram"),  # 缺 interval
+            ({"histogram": {"field": "views", "interval": 10,
+                            "extended_bounds": {"min": 0}}}, "histogram"),
+            ({"date_histogram": {"field": "published", "calendar_interval": "month",
+                                 "format": "yyyy-MM"}}, "date_histogram"),
+            ({"date_histogram": {"field": "published", "calendar_interval": "month",
+                                 "time_zone": "Asia/Shanghai"}}, "date_histogram"),
+            ({"date_histogram": {"field": "published",
+                                 "calendar_interval": "month",
+                                 "fixed_interval": "1d"}}, "date_histogram"),
+        ]
+        for spec, name in cases:
+            with self.assertRaises(_bad_request()) as ctx:
+                self.es.search(index="notes", size=0, aggs={"a": spec})
+            self.assertEqual(ctx.exception.status_code, 400, name)
+            self.assertEqual(_error_type(ctx.exception), "parsing_exception", name)
+
+
+@unittest.skipUnless(elasticsearch is not None, ES_CLIENT_MISSING)
+class TestRangeAggregations(EsCase):
+    """histogram / date_histogram 经真客户端返回的桶形状。"""
+
+    DOCS = [
+        {"title": "a", "views": 10, "published": "2026-01-05T10:00:00Z"},
+        {"title": "b", "views": 60, "published": "2026-01-20T00:00:00Z"},
+        {"title": "c", "views": 70, "published": "2026-03-01T00:00:00Z"},
+        {"title": "d", "views": 130, "published": "2026-03-15T00:00:00Z"},
+        {"title": "e", "views": 240, "published": "2026-05-01T00:00:00Z"},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.es.indices.create(index="metrics", mappings={"properties": {
+            "title": {"type": "text"},
+            "views": {"type": "integer"},
+            "published": {"type": "date"},
+        }})
+        operations = []
+        for position, doc in enumerate(self.DOCS):
+            operations.append({"index": {"_index": "metrics",
+                                         "_id": f"m{position + 1}"}})
+            operations.append(doc)
+        self.assertFalse(self.es.bulk(operations=operations, refresh=True)["errors"])
+
+    def test_histogram_fills_empty_buckets(self):
+        response = self.es.search(index="metrics", size=0, aggs={
+            "by_views": {"histogram": {"field": "views", "interval": 50}}})
+        buckets = response["aggregations"]["by_views"]["buckets"]
+        self.assertEqual([(item["key"], item["doc_count"]) for item in buckets],
+                         [(0, 1), (50, 2), (100, 1), (150, 0), (200, 1)])
+
+    def test_histogram_min_doc_count_and_offset(self):
+        response = self.es.search(index="metrics", size=0, aggs={
+            "a": {"histogram": {"field": "views", "interval": 50,
+                                 "min_doc_count": 1}},
+            "b": {"histogram": {"field": "views", "interval": 100,
+                                 "offset": 10}}})
+        buckets = response["aggregations"]["a"]["buckets"]
+        self.assertEqual([item["key"] for item in buckets], [0, 50, 100, 200])
+        shifted = response["aggregations"]["b"]["buckets"]
+        self.assertEqual(shifted[0]["key"], 10)
+        self.assertEqual(sum(item["doc_count"] for item in shifted), 5)
+
+    def test_date_histogram_calendar_month(self):
+        response = self.es.search(index="metrics", size=0, aggs={
+            "by_month": {"date_histogram": {
+                "field": "published", "calendar_interval": "month"}}})
+        buckets = response["aggregations"]["by_month"]["buckets"]
+        self.assertEqual([item["key_as_string"] for item in buckets],
+                         ["2026-01-01T00:00:00.000Z",
+                          "2026-02-01T00:00:00.000Z",
+                          "2026-03-01T00:00:00.000Z",
+                          "2026-04-01T00:00:00.000Z",
+                          "2026-05-01T00:00:00.000Z"])
+        self.assertEqual([item["doc_count"] for item in buckets], [2, 0, 2, 0, 1])
+
+    def test_date_histogram_sub_aggregation(self):
+        response = self.es.search(index="metrics", size=0, aggs={
+            "by_month": {"date_histogram": {
+                "field": "published", "calendar_interval": "month",
+                "min_doc_count": 1},
+                "aggs": {"avg_views": {"avg": {"field": "views"}}}}})
+        buckets = response["aggregations"]["by_month"]["buckets"]
+        self.assertEqual([item["doc_count"] for item in buckets], [2, 2, 1])
+        self.assertEqual(buckets[0]["avg_views"]["value"], 35.0)
 
 
 class TestConcurrency(EsCase):

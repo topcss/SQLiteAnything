@@ -187,17 +187,30 @@ def _es_seed(middleware):
     _es_clear(middleware)
     store = EsStore(_path(middleware, "es.db"))
     try:
-        store.create_index(ES_INDEX, settings={"number_of_replicas": 0})
+        store.create_index(
+            ES_INDEX, settings={"number_of_replicas": 0},
+            mappings={"properties": {
+                "title": {"type": "text"},
+                "body": {"type": "text"},
+                "tags": {"type": "keyword"},
+                "level": {"type": "keyword"},
+                "views": {"type": "long"},
+                "published": {"type": "date"},
+            }})
+        # views/published 是给控制台试 histogram / date_histogram 用的（显式 date 才能按日期分桶）
         docs = [
             ("note-1", {"title": "希格斯玻色子的发现",
                         "body": "2012 年 ATLAS 与 CMS 在大型强子对撞机上观测到质量约 125 GeV 的新玻色子。",
-                        "tags": ["demo", "higgs", "lhc"], "level": "info"}),
+                        "tags": ["demo", "higgs", "lhc"], "level": "info",
+                        "views": 1250, "published": "2026-01-05"}),
             ("note-2", {"title": "引力波的首次直接探测",
                         "body": "LIGO 于 2015 年 9 月 14 日探测到双黑洞并合事件 GW150914。",
-                        "tags": ["demo", "ligo", "gravity"], "level": "info"}),
+                        "tags": ["demo", "ligo", "gravity"], "level": "info",
+                        "views": 980, "published": "2026-02-11"}),
             ("note-3", {"title": "示例数据可以随时清理",
                         "body": "右上角「清空示例数据」只删除 demo-notes 索引。",
-                        "tags": ["demo"], "level": "notice"}),
+                        "tags": ["demo"], "level": "notice",
+                        "views": 320, "published": "2026-03-20"}),
         ]
         for doc_id, source in docs:
             store.put_doc(ES_INDEX, doc_id, source)
