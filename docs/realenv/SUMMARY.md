@@ -48,7 +48,7 @@
 - **Elasticsearch**：scroll/PIT/search_after/nested/geo/suggest/script/`_msearch`/`_reindex`/别名/鉴权；模拟层仍允许通配删索引（e2e 清理依赖）。
 - **Neo4j**：`CREATE INDEX`/`CREATE CONSTRAINT`/多库/`LOAD CSV`/`CALL {}`/`SHOW`/`EXPLAIN`/`apoc`；`labels()`/`keys()` 顺序无契约。
 - **S3**：对象多版本、ACL/桶策略真实授权、CORS/生命周期/通知/复制/加密、STS、SigV2、虚拟主机寻址、多段 Range；最小分片 5 MiB 未强制。
-- **MySQL**：无变化 `UPDATE` 的 `affected_rows`（按匹配行返回）、`UPDATE/DELETE ... LIMIT`、反斜杠转义、5.7 `SHOW COLUMNS` 显示宽度、8.0 `DEFAULT_GENERATED`、JDBC 服务端预处理元数据。
+- **MySQL**：无变化 `UPDATE` 的 `affected_rows`（按匹配行返回）、反斜杠转义、5.7 `SHOW COLUMNS` 显示宽度、8.0 `DEFAULT_GENERATED`、JDBC 服务端预处理元数据。
 - **Kafka**：多副本/ISR、事务与精确一次、幂等去重、日志压实、SASL/TLS/ACL、增量 Fetch、zstd/lz4/snappy。
 - **Nacos**：gRPC（2.x 默认传输）、集群/Raft、鉴权、灰度/beta、加密配置、导入导出、推送轨迹；保护阈值按文档语义实现但真实 2.5.5 本次未触发；v1 配置历史详情在本镜像返回空。
 

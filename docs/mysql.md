@@ -100,6 +100,12 @@ capability flags、字符集、状态位、认证插件名。声明开启的能�
 - `SELECT`（含 JOIN、子查询、聚合、窗口函数、`LIMIT n` 与 `LIMIT offset, n`）；
 - `INSERT` / `REPLACE` / `UPDATE` / `DELETE`，返回 affected rows 与
   `LAST_INSERT_ID()`；
+- 单表 `UPDATE` / `DELETE` 支持 `ORDER BY ...` 与 `LIMIT n`（UPDATE 的
+  `LOW_PRIORITY`/`IGNORE`、DELETE 的 `LOW_PRIORITY`/`QUICK`/`IGNORE` 也接受）：改写为
+  `rowid IN (SELECT rowid FROM tbl [WHERE ...] [ORDER BY ...] LIMIT n)` 子查询。
+  `LIMIT` 只接受单个非负整数，`LIMIT 2,3`、负数、小数按 MySQL 报 1064；
+  无 `ORDER BY` 时按 SQLite 存储顺序（近似主键/插入顺序）选行；多表
+  `UPDATE` / `DELETE` 和 `WITHOUT ROWID` 表明确报 1235；
 - `INSERT ... ON DUPLICATE KEY UPDATE` 改写为 SQLite 的 `ON CONFLICT ... DO UPDATE`
   （冲突目标取主键，无主键时取首个唯一索引），未列出的列保留原值；
 - `SET`（`NAMES`、`autocommit`、`@@session.x`）、`USE`；
@@ -153,7 +159,9 @@ capability flags、字符集、状态位、认证插件名。声明开启的能�
 | 服务器端游标、`COM_STMT_FETCH` | 不支持 |
 | `ON DUPLICATE KEY UPDATE` | 改写为 `ON CONFLICT(<主键/唯一键>) DO UPDATE`；无主键且无唯一索引时退回 `INSERT OR REPLACE` |
 | 无变化的 `UPDATE` | `affected_rows` 返回匹配行数（MySQL 返回 changed rows，通常是 0） |
-| `UPDATE/DELETE ... LIMIT n` | 不支持，报 1064 |
+| 多表 `UPDATE` / `DELETE` | 只支持单表，多表形式报 1235 |
+| `UPDATE/DELETE ... LIMIT n` | 单表支持（含 `ORDER BY`）；`LIMIT offset, n`、负数、小数按 MySQL 报 1064；无 `ORDER BY` 时按 SQLite 存储顺序（近似主键/插入顺序）选行，不保证与 InnoDB 物理顺序一致 |
+| `WITHOUT ROWID` 表的 `ORDER BY/LIMIT` | 不支持改写，报 1235 |
 | 字符串反斜杠转义 | 不按 MySQL 规则解释，`LENGTH` 等结果可能不同 |
 | 5.7 `SHOW COLUMNS` 的 `Type` | 无显示宽度（`bigint` 而非 `bigint(20)`） |
 | 8.0 `SHOW COLUMNS` 的 `Extra` | 不返回 `DEFAULT_GENERATED` |
@@ -203,7 +211,7 @@ MySQL 的“库”是逻辑概念：`CREATE DATABASE` / `USE` 不改文件，所
 ## 8. 测试
 
 ```bash
-python -m unittest discover -s tests/mysql -t .   # 协议/认证/DDL/SHOW/事务/预处理
+python -m unittest discover -s tests/mysql -t .   # 协议/认证/DDL/DML LIMIT/SHOW/事务/预处理
 python -m unittest tests.e2e.test_mysql           # PyMySQL 端到端（5.7 + 8.0）
 python -m tests.realenv.run_compare --targets sim,real --only mysql   # 真实 5.7/8.0 对拍
 ```

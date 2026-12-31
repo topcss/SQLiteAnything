@@ -1336,8 +1336,280 @@ def _normalize_sql(text: str, session: "Session") -> str:
     return _unmask(masked, originals)
 
 
+# ---------------------------------------------------------------------------
+# UPDATE / DELETE ... ORDER BY / LIMIT
+# ---------------------------------------------------------------------------
+
+_DML_IDENT = r"`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[A-Za-z_][\w$]*"
+_DML_ALIAS_STOP = frozenset({
+    "SET", "WHERE", "ORDER", "LIMIT", "FROM", "USING", "JOIN",
+    "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL",
+    "STRAIGHT_JOIN", "ON", "GROUP", "HAVING", "UNION", "PARTITION",
+})
+_DML_JOIN_STARTS = frozenset({
+    "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL",
+    "STRAIGHT_JOIN", "USING", "ON",
+})
+
+
+def _top_tokens(text: str) -> list[tuple[str, int, int]]:
+    """顶层（括号外）单词 token，跳过反引号标识符和引号串。"""
+    tokens: list[tuple[str, int, int]] = []
+    depth = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char in ("'", '"', "`"):
+            quote = char
+            index += 1
+            while index < length:
+                if text[index] == "\\" and quote == "'":
+                    index += 2
+                    continue
+                if text[index] == quote:
+                    if index + 1 < length and text[index + 1] == quote:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth -= 1
+            index += 1
+            continue
+        if depth == 0 and (char.isalpha() or char == "_"):
+            start = index
+            index += 1
+            while index < length and (
+                    text[index].isalnum() or text[index] in "_$"):
+                index += 1
+            tokens.append((text[start:index].upper(), start, index))
+            continue
+        index += 1
+    return tokens
+
+
+def _split_dml_tail(tail: str) -> tuple[str, str | None, str | None, str | None]:
+    """把 UPDATE/DELETE 的尾部拆成 ``(主体, WHERE, ORDER BY, LIMIT)``。"""
+    tokens = _top_tokens(tail)
+    events: list[tuple[int, str, int, int]] = []
+    index = 0
+    while index < len(tokens):
+        word, start, end = tokens[index]
+        if word == "WHERE":
+            events.append((0, "WHERE", start, end))
+        elif word == "ORDER" and index + 1 < len(tokens) \
+                and tokens[index + 1][0] == "BY":
+            events.append((1, "ORDER BY", start, tokens[index + 1][2]))
+            index += 2
+            continue
+        elif word == "LIMIT":
+            events.append((2, "LIMIT", start, end))
+        index += 1
+    last = -1
+    for order, kind, _, _ in events:
+        if order <= last:
+            raise MySQLError(wire.ER_PARSE_ERROR,
+                             f"{kind} 子句重复或顺序错误", "42000")
+        last = order
+    base = tail[:events[0][2]].strip() if events else tail.strip()
+    pieces: dict[str, str | None] = {"WHERE": None, "ORDER BY": None,
+                                     "LIMIT": None}
+    for position, (_, kind, _, content_start) in enumerate(events):
+        content_end = (events[position + 1][2]
+                       if position + 1 < len(events) else len(tail))
+        content = tail[content_start:content_end].strip()
+        if not content:
+            raise MySQLError(wire.ER_PARSE_ERROR,
+                             f"{kind} 子句缺少内容", "42000")
+        pieces[kind] = content
+    return base, pieces["WHERE"], pieces["ORDER BY"], pieces["LIMIT"]
+
+
+def _dml_head_error(rest: str, keyword: str) -> MySQLError:
+    body = rest.lstrip()
+    first = re.match(r"(?is)([A-Za-z_]\w*)", body)
+    multi = body.startswith(",") or bool(
+        first and first.group(1).upper() in _DML_JOIN_STARTS) or any(
+        word == "SET" for word, _, _ in _top_tokens(rest))
+    if multi:
+        return MySQLError(wire.ER_NOT_SUPPORTED_YET,
+                          f"不支持多表 {keyword}，只支持单表 {keyword}", "42000")
+    return MySQLError(wire.ER_PARSE_ERROR,
+                      f"{keyword} 语法错误：缺少 SET", "42000")
+
+
+def _dml_rowid_alias(session: "Session", table: str) -> str:
+    """选一个没被列名占用的 rowid 别名；WITHOUT ROWID 表明确报不支持。"""
+    conn = session.conn
+    info = conn.execute(
+        f"PRAGMA table_info({_quote_ident(table)})").fetchall()
+    if not info:
+        # 表不存在时交给 SQLite 报错并映射成 1146
+        return "rowid"
+    try:
+        row = conn.execute(
+            "SELECT wr FROM pragma_table_list "
+            "WHERE schema='main' AND lower(name)=lower(?)",
+            (table,)).fetchone()
+        without_rowid = bool(row and int(row[0]))
+    except sqlite3.Error:  # pragma: no cover - 老 SQLite 退回 DDL 文本判断
+        ddl = conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='table' AND lower(name)=lower(?)",
+            (table,)).fetchone()
+        without_rowid = bool(ddl and re.search(
+            r"(?is)\bWITHOUT\s+ROWID\b", str(ddl[0] or "")))
+    if without_rowid:
+        raise MySQLError(
+            wire.ER_NOT_SUPPORTED_YET,
+            f"表 `{table}` 是 WITHOUT ROWID 表，不支持 ORDER BY / LIMIT 改写",
+            "42000")
+    columns = {str(row[1]).lower() for row in info}
+    for alias in ("rowid", "_rowid_", "oid"):
+        if alias not in columns:
+            return alias
+    raise MySQLError(
+        wire.ER_NOT_SUPPORTED_YET,
+        f"表 `{table}` 的 rowid 别名都被列名占用，无法改写 ORDER BY / LIMIT",
+        "42000")
+
+
+def _translate_update_delete(sql: str, session: "Session") -> str | None:
+    """单表 UPDATE/DELETE：收编修饰符，并把 ORDER BY / LIMIT 改写成 rowid 子查询。
+
+    ``LIMIT 2,3`` / 负数 / 小数在 MySQL 里对 UPDATE/DELETE 都是 1064；多表形式
+    和 WITHOUT ROWID 表明确报 1235，不静默降级。
+    """
+    masked, originals = _mask_strings(sql)
+    text = masked.lstrip()
+    head = re.match(r"(?is)^(UPDATE|DELETE)\b", text)
+    if not head:
+        return None
+    keyword = head.group(1).upper()
+    pos = head.end()
+
+    mods: set[str] = set()
+    while True:
+        match = re.match(r"(?is)\s+(LOW_PRIORITY|QUICK|IGNORE)\b", text[pos:])
+        if not match:
+            break
+        mods.add(match.group(1).upper())
+        pos += match.end()
+
+    if keyword == "DELETE":
+        from_match = re.match(r"(?is)\s+FROM\b", text[pos:])
+        if not from_match:
+            if re.search(r"(?is)\bFROM\b", text[pos:]):
+                raise MySQLError(wire.ER_NOT_SUPPORTED_YET,
+                                 "不支持多表 DELETE，只支持单表 DELETE", "42000")
+            raise MySQLError(wire.ER_PARSE_ERROR,
+                             "DELETE 语法错误：缺少 FROM", "42000")
+        pos += from_match.end()
+
+    table_match = re.match(
+        rf"(?is)\s*(?P<table>{_DML_IDENT})"
+        rf"(?:\s*\.\s*(?P<second>{_DML_IDENT}))?", text[pos:])
+    if not table_match:
+        raise MySQLError(wire.ER_PARSE_ERROR,
+                         f"{keyword} 语法错误：缺少表名", "42000")
+    table_sql = table_match.group(0).strip()
+    table_name = _unquote(table_match.group("second")
+                          or table_match.group("table"))
+    pos += table_match.end()
+
+    alias_sql = None
+    alias_match = re.match(
+        rf"(?is)\s+AS\s+(?P<alias>{_DML_IDENT})(?![\w$])", text[pos:])
+    if not alias_match:
+        candidate = re.match(
+            rf"(?is)\s+(?P<alias>{_DML_IDENT})(?![\w$])", text[pos:])
+        if candidate:
+            raw = candidate.group("alias")
+            if raw[:1] in ("`", '"') or raw.upper() not in _DML_ALIAS_STOP:
+                alias_match = candidate
+    if alias_match:
+        alias_sql = alias_match.group("alias")
+        pos += alias_match.end()
+
+    rest = text[pos:]
+    if keyword == "UPDATE":
+        set_match = re.match(r"(?is)\s*SET\b", rest)
+        if not set_match:
+            raise _dml_head_error(rest, keyword)
+        tail = rest[set_match.end():]
+    else:
+        body = rest.lstrip()
+        first_word = re.match(r"(?is)([A-Za-z_]\w*)", body)
+        if body.startswith(",") or (
+                first_word
+                and first_word.group(1).upper() in _DML_JOIN_STARTS):
+            raise MySQLError(wire.ER_NOT_SUPPORTED_YET,
+                             "不支持多表 DELETE，只支持单表 DELETE", "42000")
+        tail = rest
+
+    base, where_sql, order_sql, limit_sql = _split_dml_tail(tail)
+    if keyword == "UPDATE" and not base:
+        raise MySQLError(wire.ER_PARSE_ERROR,
+                         "UPDATE 语法错误：SET 后缺少赋值", "42000")
+    if keyword == "DELETE" and base:
+        raise MySQLError(wire.ER_PARSE_ERROR,
+                         f"DELETE 语法错误：无法解析 {base[:40]!r}", "42000")
+
+    limit_value: int | None = None
+    if limit_sql is not None:
+        if not re.fullmatch(r"\d+", limit_sql):
+            raise MySQLError(
+                wire.ER_PARSE_ERROR,
+                f"LIMIT 只支持单个非负整数，收到 {limit_sql!r}", "42000")
+        limit_value = int(limit_sql)
+        if limit_value >= 2 ** 64:
+            raise MySQLError(wire.ER_PARSE_ERROR,
+                             f"LIMIT 超出范围：{limit_sql}", "42000")
+
+    target_sql = table_sql + (f" AS {alias_sql}" if alias_sql else "")
+    prefix = ("UPDATE OR IGNORE" if keyword == "UPDATE" and "IGNORE" in mods
+              else "UPDATE")
+    if order_sql is None and limit_sql is None:
+        if keyword == "UPDATE":
+            statement = f"{prefix} {target_sql} SET {base}"
+        else:
+            statement = f"DELETE FROM {target_sql}"
+        if where_sql:
+            statement += f" WHERE {where_sql}"
+        return _unmask(statement, originals)
+
+    rowid_alias = _dml_rowid_alias(session, table_name)
+    qualifier = f"{alias_sql}.{rowid_alias}" if alias_sql else rowid_alias
+    inner = f"SELECT {qualifier} FROM {target_sql}"
+    if where_sql:
+        inner += f" WHERE {where_sql}"
+    if order_sql:
+        inner += f" ORDER BY {order_sql}"
+    if limit_value is not None:
+        # SQLite 的 LIMIT 是有符号 64 位；更大的值按「不限制」处理
+        inner += " LIMIT -1" if limit_value > 2 ** 63 - 1 \
+            else f" LIMIT {limit_value}"
+
+    if keyword == "UPDATE":
+        statement = (f"{prefix} {target_sql} SET {base} "
+                     f"WHERE {qualifier} IN ({inner})")
+    else:
+        statement = f"DELETE FROM {target_sql} WHERE {qualifier} IN ({inner})"
+    return _unmask(statement, originals)
+
+
 def translate(sql: str, session: "Session") -> str:
     """查询/写入语句翻译：字符串先掩码，避免函数改写误伤引号里的内容。"""
+    rewritten = _translate_update_delete(sql, session)
+    if rewritten is not None:
+        sql = rewritten
     return _normalize_sql(sql, session).strip()
 
 
