@@ -16,6 +16,7 @@ const ICONS = {
   kafka: "radio",
   mqtt: "radio",
   nacos: "network",
+  ldap: "key-round",
 };
 
 export async function render(root, ctx) {

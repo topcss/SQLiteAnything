@@ -188,6 +188,37 @@ def check_vector() -> list[str]:
             if _ours(str(item.get("name", "")))]
 
 
+def check_ldap() -> list[str]:
+    """LDAP 残留：对比用例命名空间 ``ou=parity-*`` 的条目。"""
+    try:
+        import ldap3
+    except ImportError:
+        return []
+    server = ldap3.Server(endpoints.HOST, port=endpoints.LDAP_PORT,
+                          get_info=ldap3.NONE, connect_timeout=5)
+    try:
+        conn = ldap3.Connection(server, user=endpoints.LDAP_ADMIN_DN,
+                                password=endpoints.LDAP_ADMIN_PASSWORD,
+                                authentication=ldap3.SIMPLE, auto_bind=True,
+                                receive_timeout=5)
+    except Exception:  # noqa: BLE001 - 容器没起时不算残留
+        return []
+    try:
+        conn.search(endpoints.LDAP_BASE_DN, "(objectClass=*)",
+                    search_scope=ldap3.SUBTREE, attributes=["1.1"])
+        found = []
+        for item in conn.response:
+            if item.get("type") != "searchResEntry":
+                continue
+            dn = str(item.get("dn", ""))
+            first = dn.split(",", 1)[0].split("=", 1)[-1]
+            if _ours(first):
+                found.append(f"ldap entry: {dn}")
+        return found
+    finally:
+        conn.unbind()
+
+
 def check_mqtt() -> list[str]:
     """MQTT 3.1.1 没有枚举 retained/会话的协议接口，这里只做占位。
 
@@ -207,6 +238,7 @@ CHECKS = {
     "pgwire": check_pgwire,
     "vector": check_vector,
     "mqtt": check_mqtt,
+    "ldap": check_ldap,
 }
 
 

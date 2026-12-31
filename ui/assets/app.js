@@ -15,6 +15,7 @@ import * as s3Page from "../s3/index.js";
 import * as kafkaPage from "../kafka/index.js";
 import * as mqttPage from "../mqtt/index.js";
 import * as nacosPage from "../nacos/index.js";
+import * as ldapPage from "../ldap/index.js";
 import * as completenessPage from "../completeness/index.js";
 import * as settingsPage from "../settings/index.js";
 
@@ -34,6 +35,7 @@ const NAV = [
   { section: "mqtt", label: "MQTT", icon: "radio", page: mqttPage, category: "messaging" },
   { section: "s3", label: "MinIO", icon: "hard-drive", page: s3Page, category: "storage" },
   { section: "nacos", label: "Nacos", icon: "network", page: nacosPage, category: "governance" },
+  { section: "ldap", label: "LDAP", icon: "key-round", page: ldapPage, category: "governance" },
   { section: "completeness", label: "能力覆盖", icon: "shield-check", page: completenessPage, group: "workbench" },
 ];
 

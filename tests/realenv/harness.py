@@ -46,6 +46,8 @@ class ParityCase(unittest.TestCase):
 
     #: 模拟层 CLI 里带连字符的开关名（真实端点名仍用下划线）
     SIM_FLAGS: dict[str, str] = {}
+    #: 模拟层服务选项（例如 ldap 的 admin_dn/admin_password）
+    SERVICE_OPTIONS: dict[str, dict] = {}
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -76,7 +78,8 @@ class ParityCase(unittest.TestCase):
         if "s3" in targets:
             extra.extend(["--s3-access-key", endpoints.S3_ACCESS_KEY,
                           "--s3-secret-key", endpoints.S3_SECRET_KEY])
-        cls.serve = ServeProcess(targets, cls.tmp, extra=extra, flags=cls.SIM_FLAGS)
+        cls.serve = ServeProcess(targets, cls.tmp, extra=extra, flags=cls.SIM_FLAGS,
+                                 service_options=cls.SERVICE_OPTIONS)
         try:
             cls.serve.start(cls.KINDS[0])
         except Exception:

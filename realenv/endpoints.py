@@ -15,6 +15,7 @@
     SQLITEANY_REAL_MQTT_PORT=11883
     SQLITEANY_REAL_MYSQL57_PORT=13306
     SQLITEANY_REAL_MYSQL80_PORT=13307
+    SQLITEANY_REAL_LDAP_PORT=1389
 
 凭据固定为 compose 里的本地开发值（PostgreSQL 的 postgres/postgres、
 MySQL 的 root/root、MinIO 的 minioadmin/minioadmin，其余无认证）。
@@ -42,6 +43,7 @@ QDRANT_PORT = _port("QDRANT", 16333)
 MQTT_PORT = _port("MQTT", 11883)
 MYSQL57_PORT = _port("MYSQL57", 13306)
 MYSQL80_PORT = _port("MYSQL80", 13307)
+LDAP_PORT = _port("LDAP", 1389)
 
 S3_ACCESS_KEY = os.environ.get("SQLITEANY_REAL_S3_ACCESS_KEY", "minioadmin")
 S3_SECRET_KEY = os.environ.get("SQLITEANY_REAL_S3_SECRET_KEY", "minioadmin")
@@ -53,6 +55,13 @@ PG_DATABASE = os.environ.get("SQLITEANY_REAL_PG_DATABASE", "postgres")
 
 MYSQL_USER = os.environ.get("SQLITEANY_REAL_MYSQL_USER", "root")
 MYSQL_PASSWORD = os.environ.get("SQLITEANY_REAL_MYSQL_PASSWORD", "root")
+
+LDAP_ADMIN_DN = os.environ.get("SQLITEANY_REAL_LDAP_ADMIN_DN",
+                               "cn=admin,dc=example,dc=org")
+LDAP_ADMIN_PASSWORD = os.environ.get("SQLITEANY_REAL_LDAP_ADMIN_PASSWORD",
+                                     "adminsecret")
+LDAP_BASE_DN = os.environ.get("SQLITEANY_REAL_LDAP_BASE_DN",
+                              "dc=example,dc=org")
 
 #: ``tests/realenv`` 里用来选择目标：``real``（真实容器）或 ``sim``（SQLiteAnything）
 TARGET = os.environ.get("SQLITEANY_E2E_TARGET", "sim").strip().lower()
@@ -70,4 +79,5 @@ ALL = {
     "mqtt": (HOST, MQTT_PORT),
     "mysql57": (HOST, MYSQL57_PORT),
     "mysql80": (HOST, MYSQL80_PORT),
+    "ldap": (HOST, LDAP_PORT),
 }

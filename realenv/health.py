@@ -188,6 +188,27 @@ def check_mysql80() -> str:
     return _check_mysql(endpoints.MYSQL80_PORT)
 
 
+def check_ldap() -> str:
+    import ldap3
+
+    server = ldap3.Server(endpoints.HOST, port=endpoints.LDAP_PORT,
+                          get_info=ldap3.NONE, connect_timeout=8)
+    conn = ldap3.Connection(server, user=endpoints.LDAP_ADMIN_DN,
+                            password=endpoints.LDAP_ADMIN_PASSWORD,
+                            authentication=ldap3.SIMPLE, auto_bind=True,
+                            receive_timeout=8)
+    try:
+        conn.search("", "(objectClass=*)", search_scope=ldap3.BASE,
+                    attributes=["vendorName", "vendorVersion"])
+        attrs = {}
+        for item in conn.response:
+            if item.get("type") == "searchResEntry":
+                attrs = {k.lower(): v for k, v in item.get("attributes", {}).items()}
+        return f"ldap {attrs.get('vendorname', ['?'])[0]} "
+    finally:
+        conn.unbind()
+
+
 CHECKS = {
     "redis": check_redis,
     "mongo": check_mongo,
@@ -201,6 +222,7 @@ CHECKS = {
     "mqtt": check_mqtt,
     "mysql57": check_mysql57,
     "mysql80": check_mysql80,
+    "ldap": check_ldap,
 }
 
 
